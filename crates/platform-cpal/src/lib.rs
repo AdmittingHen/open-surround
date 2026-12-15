@@ -12,6 +12,7 @@
 //! thread through [`runtime::Backend`].
 
 pub mod cables;
+pub mod scream;
 pub mod sessions;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,12 +32,15 @@ pub enum CaptureSource {
     Input(String),
     /// Loopback of an output device (Windows: a virtual cable's playback side).
     Loopback(String),
+    /// Scream network stream on this UDP port (Windows Advanced mode).
+    Scream(u16),
 }
 
 impl CaptureSource {
     pub fn device_name(&self) -> &str {
         match self {
             CaptureSource::Input(n) | CaptureSource::Loopback(n) => n,
+            CaptureSource::Scream(_) => "Scream",
         }
     }
 }
@@ -129,20 +133,26 @@ pub struct CpalConfig {
 /// device's current rate (Windows can't change a loopback rate; on macOS
 /// the Open Surround device follows what apps play).
 pub fn capture_rate(src: &CaptureSource) -> Option<u32> {
+    if let CaptureSource::Scream(port) = src {
+        return scream::probe(*port, Duration::from_millis(1500)).map(|f| f.sample_rate);
+    }
     let d = find_device(src.device_name(), matches!(src, CaptureSource::Loopback(_)))?;
     let cfg = match src {
         CaptureSource::Loopback(_) => d.default_output_config().ok()?,
-        CaptureSource::Input(_) => d.default_input_config().ok()?,
+        CaptureSource::Input(_) | CaptureSource::Scream(_) => d.default_input_config().ok()?,
     };
     Some(cfg.sample_rate())
 }
 
 /// Channels the capture source carries (the "what it supports" display).
 pub fn capture_channels(src: &CaptureSource) -> Option<u16> {
+    if let CaptureSource::Scream(port) = src {
+        return scream::probe(*port, Duration::from_millis(500)).map(|f| u16::from(f.channels));
+    }
     let d = find_device(src.device_name(), matches!(src, CaptureSource::Loopback(_)))?;
     let cfg = match src {
         CaptureSource::Loopback(_) => d.default_output_config().ok()?,
-        CaptureSource::Input(_) => d.default_input_config().ok()?,
+        CaptureSource::Input(_) | CaptureSource::Scream(_) => d.default_input_config().ok()?,
     };
     Some(cfg.channels())
 }
@@ -190,8 +200,28 @@ pub struct CpalBackend {
     input: Option<rtrb::Consumer<f32>>,
     output: Option<rtrb::Producer<f32>>,
     streams: Option<Streams>,
+    scream: Option<ScreamRx>,
     output_name: String,
     out_capacity: usize,
+    /// Lowest input backlog (frames) seen in the current window.
+    in_min: usize,
+    in_reads: usize,
+    last_activity: u64,
+    last_activity_at: Instant,
+}
+
+struct ScreamRx {
+    state: Arc<scream::ReceiverState>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for ScreamRx {
+    fn drop(&mut self) {
+        self.state.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 impl std::fmt::Debug for CpalBackend {
@@ -211,8 +241,13 @@ impl CpalBackend {
             input: None,
             output: None,
             streams: None,
+            scream: None,
             output_name: String::new(),
             out_capacity: 0,
+            in_min: usize::MAX,
+            in_reads: 0,
+            last_activity: 0,
+            last_activity_at: Instant::now(),
         };
         me.connect()?;
         Ok(me)
@@ -258,69 +293,87 @@ impl CpalBackend {
 
     fn connect(&mut self) -> Result<(), BackendError> {
         self.streams = None;
+        self.scream = None;
         self.shared = Arc::new(Shared::default());
-        let loopback = matches!(self.cfg.capture, CaptureSource::Loopback(_));
-        let in_dev = find_device(self.cfg.capture.device_name(), loopback).ok_or_else(|| {
-            BackendError::Disconnected(format!(
-                "\"{}\" was not found",
-                self.cfg.capture.device_name()
-            ))
-        })?;
         let out_dev = self.resolve_output()?;
         self.output_name = out_dev.to_string();
-
-        let in_default = if loopback {
-            in_dev.default_output_config()
-        } else {
-            in_dev.default_input_config()
-        }
-        .map_err(|e| BackendError::Disconnected(format!("capture format: {e}")))?;
-        let in_channels = in_default.channels();
-        let in_buffer = buffer_for(in_default.buffer_size(), self.cfg.block);
-        let out_buffer = out_dev
-            .default_output_config()
-            .map(|c| buffer_for(c.buffer_size(), self.cfg.block))
-            .unwrap_or_default();
-        let in_format = in_default.sample_format();
         let out_format = out_dev
             .default_output_config()
             .map(|c| c.sample_format())
             .unwrap_or(SampleFormat::F32);
+        let out_buffer = out_dev
+            .default_output_config()
+            .map(|c| buffer_for(c.buffer_size(), self.cfg.block))
+            .unwrap_or_default();
 
         let rate = self.cfg.sample_rate;
         let block = self.cfg.block;
-        let in_cfg = StreamConfig {
-            channels: in_channels,
-            sample_rate: rate,
-            buffer_size: in_buffer,
-        };
         let out_cfg = StreamConfig {
             channels: self.cfg.out_channels as u16,
             sample_rate: rate,
             buffer_size: out_buffer,
         };
 
-        // Rings sized for ~16 blocks: plenty of slack, little latency (the
-        // runtime keeps the output queue near its target).
-        let (in_prod, in_cons) = rtrb::RingBuffer::<f32>::new(16 * block * DEVICE_CHANNELS);
-        let out_capacity = 16 * block * self.cfg.out_channels;
+        // Rings hold ~170 ms at 48 kHz so devices that move audio in large
+        // bursts never overflow them. Capacity adds no latency: the runtime
+        // keeps the output queue's low point near one block.
+        let ring_frames = (64 * block).max(8192);
+        let (in_prod, in_cons) = rtrb::RingBuffer::<f32>::new(ring_frames * DEVICE_CHANNELS);
+        let out_capacity = ring_frames * self.cfg.out_channels;
         let (out_prod, out_cons) = rtrb::RingBuffer::<f32>::new(out_capacity);
         self.out_capacity = out_capacity;
 
+        // Capture side: a device stream, or the Scream network receiver.
+        let mut device_input = None;
+        match &self.cfg.capture {
+            CaptureSource::Scream(port) => {
+                let state = Arc::new(scream::ReceiverState::default());
+                let thread = scream::spawn(*port, rate, in_prod, state.clone())
+                    .map_err(|e| BackendError::Disconnected(format!("Scream port {port}: {e}")))?;
+                self.scream = Some(ScreamRx {
+                    state,
+                    thread: Some(thread),
+                });
+            }
+            src => {
+                let loopback = matches!(src, CaptureSource::Loopback(_));
+                let in_dev = find_device(src.device_name(), loopback).ok_or_else(|| {
+                    BackendError::Disconnected(format!("\"{}\" was not found", src.device_name()))
+                })?;
+                let in_default = if loopback {
+                    in_dev.default_output_config()
+                } else {
+                    in_dev.default_input_config()
+                }
+                .map_err(|e| BackendError::Disconnected(format!("capture format: {e}")))?;
+                let in_cfg = StreamConfig {
+                    channels: in_default.channels(),
+                    sample_rate: rate,
+                    buffer_size: buffer_for(in_default.buffer_size(), block),
+                };
+                let map = channel_map(usize::from(in_default.channels()));
+                device_input = Some((in_dev, in_cfg, in_default.sample_format(), map, in_prod));
+            }
+        }
+
         let shared = self.shared.clone();
-        let map = channel_map(usize::from(in_channels));
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         // Streams are not Send on every platform: own them on one thread.
         let thread = std::thread::Builder::new()
             .name("opensurround-devices".into())
             .spawn(move || {
-                let built = (|| -> Result<(cpal::Stream, cpal::Stream), String> {
-                    let input = build_input(&in_dev, &in_cfg, in_format, map, in_prod, &shared)?;
+                let built = (|| -> Result<Vec<cpal::Stream>, String> {
+                    let mut streams = Vec::new();
+                    if let Some((dev, cfg, fmt, map, prod)) = device_input {
+                        let input = build_input(&dev, &cfg, fmt, map, prod, &shared)?;
+                        input.play().map_err(|e| format!("start capture: {e}"))?;
+                        streams.push(input);
+                    }
                     let output = build_output(&out_dev, &out_cfg, out_format, out_cons, &shared)?;
-                    input.play().map_err(|e| format!("start capture: {e}"))?;
                     output.play().map_err(|e| format!("start playback: {e}"))?;
-                    Ok((input, output))
+                    streams.push(output);
+                    Ok(streams)
                 })();
                 match built {
                     Ok(streams) => {
@@ -512,21 +565,51 @@ impl Backend for CpalBackend {
 
     fn read(&mut self, buf: &mut [f32]) -> Result<(), BackendError> {
         self.check()?;
+        if self
+            .scream
+            .as_ref()
+            .is_some_and(|rx| rx.state.rate_changed.load(Ordering::Acquire))
+        {
+            return Err(BackendError::Disconnected(
+                "Scream changed its sample rate — use Restart audio on the Device screen".into(),
+            ));
+        }
         let frames = buf.len() / DEVICE_CHANNELS;
         let block_time =
             Duration::from_secs_f64(frames as f64 / f64::from(self.cfg.sample_rate.max(1)));
-        // Loopback delivers nothing while the cable is silent, so after two
-        // blocks' worth of waiting we treat a missing block as silence and
-        // keep the output clocked.
-        let deadline = Instant::now() + 2 * block_time;
+        // WASAPI loopback (and Scream with silence suppression) deliver
+        // nothing while the source is silent. Wait for real audio as long as
+        // the device is still calling back; once it has been quiet for
+        // 100 ms, play silence at real-time pace to keep the output alive.
+        let shared = self.shared.clone();
+        let scream = self.scream.as_ref().map(|rx| rx.state.clone());
+        let activity = || {
+            shared.input_callbacks.load(Ordering::Relaxed)
+                + scream
+                    .as_ref()
+                    .map_or(0, |st| st.packets.load(Ordering::Relaxed))
+        };
         let Some(input) = self.input.as_mut() else {
             return Err(BackendError::Disconnected("not connected".into()));
         };
-        while input.slots() < buf.len() && Instant::now() < deadline {
-            if self.shared.failed.load(Ordering::Acquire) {
+        let mut silent = false;
+        while input.slots() < buf.len() {
+            if shared.failed.load(Ordering::Acquire) {
                 return Err(BackendError::Disconnected("capture stopped".into()));
             }
+            let now = Instant::now();
+            let act = activity();
+            if act != self.last_activity {
+                self.last_activity = act;
+                self.last_activity_at = now;
+            } else if now.duration_since(self.last_activity_at) > Duration::from_millis(100) {
+                silent = true;
+                break;
+            }
             std::thread::sleep(Duration::from_micros(500));
+        }
+        if silent {
+            std::thread::sleep(block_time);
         }
         let n = input.slots().min(buf.len()) / DEVICE_CHANNELS * DEVICE_CHANNELS;
         if let Ok(chunk) = input.read_chunk(n) {
@@ -536,6 +619,25 @@ impl Backend for CpalBackend {
             chunk.commit_all();
         }
         buf[n..].fill(0.0);
+
+        // Capture can hand over a backlog (at start, or after a hiccup) that
+        // would otherwise stay queued as extra latency forever. If the input
+        // never ran low during a ~100 ms window, drop the excess once.
+        let backlog = input.slots() / DEVICE_CHANNELS;
+        self.in_min = self.in_min.min(backlog);
+        self.in_reads += 1;
+        let window = (self.cfg.sample_rate as usize / 10 / frames.max(1)).max(4);
+        if self.in_reads >= window {
+            let keep = 2 * frames;
+            if self.in_min > keep {
+                let drop = (self.in_min - frames) * DEVICE_CHANNELS;
+                if let Ok(chunk) = input.read_chunk(drop) {
+                    chunk.commit_all();
+                }
+            }
+            self.in_min = usize::MAX;
+            self.in_reads = 0;
+        }
         Ok(())
     }
 

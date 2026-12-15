@@ -172,6 +172,18 @@ pub fn virtual_device(settings: &Settings) -> VirtualDevice {
     #[cfg(any(windows, target_os = "macos"))]
     {
         use platform_cpal::{CaptureSource, cables};
+        if cfg!(windows) && settings.windows_mode == presets::WindowsMode::AdvancedScream {
+            // Scream's format is only known once packets arrive; it carries
+            // up to 7.1 (its channel mask has no top-back-right position).
+            return VirtualDevice {
+                name: format!("Scream (UDP port {})", platform_cpal::scream::PORT),
+                found: true,
+                channels: 8,
+                max_channels: 8,
+                product: Some("Scream".into()),
+                product_url: Some("https://github.com/duncanthrax/scream".into()),
+            };
+        }
         let Ok(src) = capture_source(settings) else {
             let name = if OS == Os::MacOs {
                 MAC_DEVICE.to_owned()
@@ -259,8 +271,11 @@ fn capture_source(settings: &Settings) -> Result<platform_cpal::CaptureSource, S
         presets::WindowsMode::Direct => {
             return Err("Direct mode (APO) is not available in this build yet. Switch to Standard mode on the Device screen.".into());
         }
-        presets::WindowsMode::AdvancedDriver | presets::WindowsMode::AdvancedScream => {
-            return Err("Advanced mode is not available in this build yet. Switch to Standard mode on the Device screen.".into());
+        presets::WindowsMode::AdvancedScream => {
+            return Ok(CaptureSource::Scream(platform_cpal::scream::PORT));
+        }
+        presets::WindowsMode::AdvancedDriver => {
+            return Err("The Open Surround driver is not available in this build yet. Use Standard mode or Advanced with Scream.".into());
         }
     }
     let outs = platform_cpal::output_devices();

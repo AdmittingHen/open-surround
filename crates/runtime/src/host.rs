@@ -369,11 +369,16 @@ fn audio_thread(
     let target = cfg.target_queue_blocks * b;
     // Drift control: clock drift between devices is tiny (≈5 frames/s at
     // 100 ppm), so one frame of correction per ~100 ms window is plenty.
-    // Deciding on the window's *average* queue level ignores the swings of
-    // devices that pull in bursts and brief scheduling hiccups.
+    // It steers the window's *lowest* queue level — the real safety margin,
+    // also for devices that pull in large bursts — and because it moves at
+    // most one frame per window, a brief scheduling hiccup costs one frame.
     let window = ((0.1 * sr) / b as f32).ceil().max(4.0) as usize;
-    let mut win_sum = 0usize;
+    let mut win_min = usize::MAX;
     let mut win_len = 0usize;
+    // Far too much queued (start-up backlog, a device that stalled): skip
+    // whole blocks until the queue is back near its target. One short jump
+    // instead of permanent extra latency.
+    let mut catching_up = false;
     // Latency shown to the user: the lowest device report per window (some
     // servers report brief upward spikes when streams start or go idle).
     let mut lat_min = u64::MAX;
@@ -445,16 +450,26 @@ fn audio_thread(
         // per window, inaudible.
         let mut frames = b;
         if let Some(q) = backend.output_queue_frames() {
-            win_sum += q;
+            if catching_up {
+                if q > target + b {
+                    frames = 0;
+                    status.add_adjustment();
+                } else {
+                    catching_up = false;
+                }
+            }
+            win_min = win_min.min(q);
             win_len += 1;
             if win_len >= window {
-                let mean = win_sum / win_len;
-                win_sum = 0;
+                let low = win_min;
+                win_min = usize::MAX;
                 win_len = 0;
-                if mean > target + b {
+                if low > target + 4 * b {
+                    catching_up = true;
+                } else if frames != 0 && low > target {
                     frames = b - 1;
                     status.add_adjustment();
-                } else if mean + b + b / 2 < target {
+                } else if frames != 0 && low < b / 4 {
                     let (head, tail) = output.split_at_mut(b * oc);
                     tail[..oc].copy_from_slice(&head[(b - 1) * oc..]);
                     frames = b + 1;
@@ -471,7 +486,9 @@ fn audio_thread(
             lat_len = 0;
         }
 
-        if let Err(e) = backend.write(&output[..frames * oc]) {
+        if frames == 0 {
+            status.add_block();
+        } else if let Err(e) = backend.write(&output[..frames * oc]) {
             status.add_xrun();
             status.set_error(Some(e.to_string()));
             if matches!(e, BackendError::Fatal(_)) {

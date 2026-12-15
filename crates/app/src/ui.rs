@@ -1398,8 +1398,27 @@ fn virtual_device_section(app: &App) -> Element<'_, Message> {
                     c = c.push(text("Processes audio right on your headphones or speakers with an Audio Processing Object — no cable needed. Needs administrator rights to install. Some devices with their own enhancements don't allow it.").size(13));
                     c = c.push(status(false, String::new(), "Not available in this build yet.".into()));
                 }
-                WindowsMode::AdvancedDriver | WindowsMode::AdvancedScream => {
-                    c = c.push(text("Installs a 12-channel virtual device. Windows only loads it with test signing turned on, which shows a watermark and may conflict with anti-cheat software.").size(13));
+                WindowsMode::AdvancedScream => {
+                    c = c.push(text("Scream is a free virtual sound card (up to 7.1) that sends what Windows plays to it over the local network. Open Surround receives it on this PC. Windows only loads the Scream driver with test signing turned on, which shows a \"Test Mode\" watermark and can conflict with anti-cheat software.").size(13));
+                    c = c.push(status(
+                        app.status.running && app.status.error.is_none(),
+                        format!("Receiving {}.", vd.name),
+                        format!("Listening for {}…", vd.name),
+                    ));
+                    c = c.push(steps(&[
+                        "Open an administrator Command Prompt and run: bcdedit /set testsigning on — then restart.",
+                        "Download Scream from github.com/duncanthrax/scream/releases and install its driver (Install-x64.bat, or pnputil on Windows 11).",
+                        "In Sound settings make \"Speakers (Scream (WDM))\" the default device; Configure → 7.1 or 5.1.",
+                        "Allow Open Surround through the firewall (UDP port 4010) if Windows asks.",
+                    ]));
+                    c = c.push(
+                        button(text("Open Sound settings"))
+                            .style(button::secondary)
+                            .on_press(Message::OpenSoundSettings),
+                    );
+                }
+                WindowsMode::AdvancedDriver => {
+                    c = c.push(text("Installs a 12-channel (7.1.4) Open Surround virtual device. Windows only loads it with test signing turned on, which shows a watermark and may conflict with anti-cheat software.").size(13));
                     c = c.push(status(false, String::new(), "Not available in this build yet.".into()));
                 }
             }
