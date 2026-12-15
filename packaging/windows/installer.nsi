@@ -61,6 +61,9 @@ Section "Install"
   File "${SRC}\${EXE}"
   File "${SRC}\opensurround-direct.exe"
   File "${SRC}\opensurround_apo.dll"
+  SetOutPath "$INSTDIR\driver"
+  File /r "${SRC}\driver\*.*"
+  SetOutPath "$INSTDIR"
   File "${SRC}\LICENSE.txt"
   File "${SRC}\THIRD_PARTY_NOTICES.md"
   File "${SRC}\README.txt"
@@ -89,11 +92,14 @@ Section "Uninstall"
   ; Direct mode: give every device its own effects back, then unregister.
   nsExec::Exec '"$INSTDIR\opensurround-direct.exe" detach-all'
   nsExec::Exec '"$INSTDIR\opensurround-direct.exe" unregister'
+  ; Advanced mode: remove the driver if it was installed.
+  nsExec::Exec '"$INSTDIR\opensurround-direct.exe" driver-uninstall'
   ; Start-at-login entry the app adds for the current user.
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Open Surround"
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\opensurround-direct.exe"
   Delete "$INSTDIR\opensurround_apo.dll"
+  RMDir /r "$INSTDIR\driver"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\README.txt"

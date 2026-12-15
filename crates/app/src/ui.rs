@@ -1436,8 +1436,28 @@ fn virtual_device_section(app: &App) -> Element<'_, Message> {
                     );
                 }
                 WindowsMode::AdvancedDriver => {
-                    c = c.push(text("Installs a 12-channel (7.1.4) Open Surround virtual device. Windows only loads it with test signing turned on, which shows a watermark and may conflict with anti-cheat software.").size(13));
-                    c = c.push(status(false, String::new(), "Not available in this build yet.".into()));
+                    c = c.push(text("A 12-channel (7.1.4) Open Surround playback device. It is test-signed: Windows only loads it with Secure Boot off and test signing on, which shows a \"Test Mode\" watermark and can conflict with anti-cheat software. Standard mode avoids this.").size(13));
+                    c = c.push(status(
+                        vd.found,
+                        format!("Using \"{}\" — {} channels.", vd.name, vd.channels),
+                        "The driver isn't installed yet.".into(),
+                    ));
+                    c = c.push(steps(&[
+                        "Click Install driver and allow the administrator prompt. The first time, it turns on test signing and asks you to restart.",
+                        "After restarting, click Install driver again.",
+                        "In Sound settings make \"Open Surround (Advanced)\" the default device.",
+                    ]));
+                    c = c.push(
+                        row![
+                            button(text(if app.direct_busy { "Working…" } else { "Install driver" }))
+                                .style(button::primary)
+                                .on_press_maybe((!app.direct_busy).then_some(Message::DriverInstall)),
+                            button(text("Open Sound settings"))
+                                .style(button::secondary)
+                                .on_press(Message::OpenSoundSettings),
+                        ]
+                        .spacing(10),
+                    );
                 }
             }
             section("Virtual device", c)

@@ -83,6 +83,9 @@ pub const OS: Os = if cfg!(windows) {
     Os::Linux
 };
 
+/// Name of the Windows Advanced-mode driver's device.
+pub const ADVANCED_DEVICE: &str = "Open Surround (Advanced)";
+
 /// Name of the macOS driver's device.
 pub const MAC_DEVICE: &str = "Open Surround";
 
@@ -216,7 +219,13 @@ fn capture_source(settings: &Settings) -> Result<platform_cpal::CaptureSource, S
             return Ok(CaptureSource::Scream(platform_cpal::scream::PORT));
         }
         presets::WindowsMode::AdvancedDriver => {
-            return Err("The Open Surround driver is not available in this build yet. Use Standard mode or Advanced with Scream.".into());
+            return platform_cpal::output_devices()
+                .into_iter()
+                .find(|d| d.name.contains(ADVANCED_DEVICE))
+                .map(|d| CaptureSource::Loopback(d.name))
+                .ok_or_else(|| {
+                    "The Open Surround (Advanced) driver isn't installed. Use Install driver on the Device screen.".into()
+                });
         }
     }
     let outs = platform_cpal::output_devices();
@@ -296,6 +305,37 @@ pub fn direct_set(id: &str, on: bool) -> Result<(), String> {
         Ok(())
     } else {
         Err("Windows didn't allow the change (administrator rights are needed).".into())
+    }
+}
+
+/// Outcome of installing the Advanced-mode driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverInstall {
+    Installed,
+    RestartNeeded,
+    SecureBootOn,
+}
+
+/// Run the bundled driver installer as administrator (UAC prompt).
+pub fn driver_install() -> Result<DriverInstall, String> {
+    let dir = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = dir.with_file_name("driver").join("install-driver.ps1");
+    if !script.exists() {
+        return Err("The driver package is missing. Reinstall Open Surround.".into());
+    }
+    let cmd = format!(
+        "$p = Start-Process -FilePath 'powershell' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','\"{}\"' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode",
+        script.display().to_string().replace('\'', "''")
+    );
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &cmd])
+        .status()
+        .map_err(|e| e.to_string())?;
+    match status.code() {
+        Some(0) => Ok(DriverInstall::Installed),
+        Some(2) => Ok(DriverInstall::RestartNeeded),
+        Some(3) => Ok(DriverInstall::SecureBootOn),
+        _ => Err("The driver could not be installed (administrator rights are needed).".into()),
     }
 }
 

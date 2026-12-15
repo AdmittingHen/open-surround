@@ -171,6 +171,8 @@ pub enum Message {
     RefreshOutputs,
     CaptureDevice(String),
     DirectSet(String, bool),
+    DriverInstall,
+    DriverInstalled(Result<platform::DriverInstall, String>),
     DirectDone(Result<(), String>),
     WindowsMode(presets::WindowsMode),
     OpenSoundSettings,
@@ -870,6 +872,30 @@ impl App {
                     async move { platform::direct_set(&id, on) },
                     Message::DirectDone,
                 );
+            }
+            Message::DriverInstall => {
+                self.direct_busy = true;
+                return Task::perform(
+                    async { platform::driver_install() },
+                    Message::DriverInstalled,
+                );
+            }
+            Message::DriverInstalled(r) => {
+                self.direct_busy = false;
+                match r {
+                    Ok(platform::DriverInstall::Installed) => {
+                        self.info("Driver installed. Make \"Open Surround (Advanced)\" the default output in Sound settings.");
+                    }
+                    Ok(platform::DriverInstall::RestartNeeded) => {
+                        self.info("Test signing is now on. Restart the PC, then click Install driver again.");
+                    }
+                    Ok(platform::DriverInstall::SecureBootOn) => self.error(
+                        "Secure Boot is on, so Windows won't load a test-signed driver. Turn it off in your PC's firmware settings, or use Standard mode.",
+                    ),
+                    Err(e) => self.error(e),
+                }
+                self.refresh_devices();
+                self.start_audio();
             }
             Message::DirectDone(r) => {
                 self.direct_busy = false;

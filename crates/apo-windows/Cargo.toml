@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 [target.'cfg(windows)'.dependencies]
 apo-core = { path = "../apo-core" }
 windows = { version = "0.62", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Apo",

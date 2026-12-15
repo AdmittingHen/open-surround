@@ -102,8 +102,21 @@ jobs:
             pacman -U --noconfirm open-surround-*.pkg.tar.zst && test -x /usr/bin/open-surround &&
             pacman -R --noconfirm open-surround && test ! -e /usr/bin/open-surround"
 
+  windows-driver:
+    name: windows driver (Advanced mode)
+    runs-on: windows-2022 # has Visual Studio + WDK
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test-sign the 12-channel driver
+        shell: pwsh
+        run: packaging/windows/driver/build.ps1 -Out dist/driver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-driver
+          path: dist/driver/*
+
   windows:
-    needs: version
+    needs: [version, windows-driver]
     runs-on: windows-latest
     env:
       VERSION: ${{ needs.version.outputs.version }}
@@ -113,6 +126,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Release build
         run: cargo build --release --locked -p open-surround -p apo-windows
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-driver
+          path: stage/driver
       - name: Stage files
         shell: bash
         run: |
@@ -141,6 +158,8 @@ jobs:
           if (-not (Test-Path "C:\Program Files\Open Surround\open-surround.exe")) { throw "not installed" }
           if (-not (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenSurround")) { throw "no uninstall entry" }
           if (-not (Test-Path "C:\Program Files\Open Surround\opensurround_apo.dll")) { throw "APO not installed" }
+          if (-not (Test-Path "C:\Program Files\Open Surround\driver\OpenSurroundAudio.inf")) { throw "driver package not installed" }
+          & "C:\Program Files\Open Surround\opensurround-direct.exe" driver-status
           & "C:\Program Files\Open Surround\opensurround-direct.exe" list
           Start-Process "C:\Program Files\Open Surround\Uninstall.exe" -ArgumentList "/S" -Wait
           Start-Sleep -Seconds 3

@@ -7,6 +7,7 @@
 //!   opensurround-direct detach-all
 //!   opensurround-direct register <path-to-opensurround_apo.dll>
 //!   opensurround-direct unregister
+//!   opensurround-direct driver-install <OpenSurroundAudio.inf> | driver-uninstall | driver-status
 //!
 //! `attach`/`detach` restart the Windows audio service afterwards.
 
@@ -78,6 +79,29 @@ fn main() {
         }
         Some("unregister") => {
             let _ = opensurround_apo::unregister();
+        }
+        Some("driver-install") => {
+            let Some(inf) = args.get(1) else {
+                fail("missing INF path".into())
+            };
+            if let Err(e) = opensurround_apo::driver::install(inf) {
+                fail(format!("{e}"));
+            }
+        }
+        Some("driver-uninstall") => {
+            if let Err(e) = opensurround_apo::driver::uninstall() {
+                fail(format!("{e}"));
+            }
+        }
+        Some("driver-status") => {
+            println!(
+                "{}",
+                if opensurround_apo::driver::installed() {
+                    "installed"
+                } else {
+                    "not installed"
+                }
+            );
         }
         _ => {
             eprintln!(

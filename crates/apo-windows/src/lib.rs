@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+pub mod driver;
 pub mod endpoint;
 
 use apo_core::{DirectConfig, Format, LiveProcessor, Processor, SharedConfig, Slots};

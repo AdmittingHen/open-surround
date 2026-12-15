@@ -11,7 +11,7 @@
 | M5 — macOS | ✅ Built and smoke-tested | cpal capture from the "Open Surround" driver (BlackHole fork built in CI, 12 ch, own UUID); Auto mode via Core Audio process objects. On a clean runner the .pkg installs and the device appears as "Open Surround — 12 ch @ 48000 Hz"; uninstall removes it |
 | M6a — Windows Standard | ✅ Built | WASAPI loopback of VB-Cable / Hi-Fi Cable / Voicemeeter / VAC with capability display and setup steps |
 | M6b — Windows Direct (APO) | ✅ Built, CI-tested in-process | COM APO (endpoint effect) wrapping the engine; settings handed over via `%ProgramData%\OpenSurround\direct.json`; per-device on/off with backup and restore of the device's own effects; tested on Windows CI by driving the COM interfaces and a real attach/detach. Needs a listening test on real hardware |
-| M6c — Windows Advanced | 🟡 Scream done | Scream receiver (UDP, up to 7.1) with setup steps; the Open Surround test-signed driver is still to do |
+| M6c — Windows Advanced | ✅ Built | Scream receiver (UDP, up to 7.1); "Open Surround (Advanced)" 12-channel test-signed driver (Virtual Audio Driver fork built and signed in CI), installed by the app (SetupAPI root device + pnputil), removed on uninstall. Loading it needs test signing, which CI can't enable, so it needs a run on real hardware |
 | M7 — Installers & releases | ✅ Built | Windows NSIS .exe + .msi + portable zip; macOS .pkg + .dmg; Linux .deb, .rpm, AppImage, tarball, Arch PKGBUILD; install/uninstall smoke tests; `v*` tags publish a release. Flatpak still to do |
 | M8 — Tuning | ⏳ | |
 

@@ -34,6 +34,7 @@
         <Component Id="DirectApo" Bitness="always64">
           <File Id="ApoDll" Source="$(Src)\opensurround_apo.dll" KeyPath="yes" />
         </Component>
+        <Directory Id="DriverFolder" Name="driver" />
         <!-- One unversioned file per component, so WiX can generate GUIDs. -->
         <Component Id="License" Bitness="always64">
           <File Source="$(Src)\LICENSE.txt" KeyPath="yes" />
@@ -55,15 +56,19 @@
                   Execute="deferred" Impersonate="no" Return="ignore" />
     <CustomAction Id="DirectUnregister" FileRef="DirectExe" ExeCommand="unregister"
                   Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="DriverUninstall" FileRef="DirectExe" ExeCommand="driver-uninstall"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="DirectDetachAll" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
       <Custom Action="DirectUnregister" After="DirectDetachAll" Condition="REMOVE=&quot;ALL&quot;" />
+      <Custom Action="DriverUninstall" After="DirectUnregister" Condition="REMOVE=&quot;ALL&quot;" />
     </InstallExecuteSequence>
 
     <Feature Id="Main" Title="Open Surround">
       <ComponentRef Id="App" />
       <ComponentRef Id="DirectHelper" />
       <ComponentRef Id="DirectApo" />
+      <Files Include="$(Src)\driver\**" Directory="DriverFolder" />
       <ComponentRef Id="License" />
       <ComponentRef Id="Notices" />
       <ComponentRef Id="Readme" />
