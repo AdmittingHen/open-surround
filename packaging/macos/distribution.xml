@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>Open Surround @VERSION@</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE.txt"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true"/>
+    <os-version min="15.0"/>
+    <choices-outline>
+        <line choice="default"/>
+    </choices-outline>
+    <choice id="default" title="Open Surround">
+        <pkg-ref id="org.bennas.opensurround"/>
+        <pkg-ref id="org.bennas.opensurround.driver"/>
+    </choice>
+    <pkg-ref id="org.bennas.opensurround" version="@VERSION@">app.pkg</pkg-ref>
+    <pkg-ref id="org.bennas.opensurround.driver" version="@VERSION@">driver.pkg</pkg-ref>
+</installer-gui-script>

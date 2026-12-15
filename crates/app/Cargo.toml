@@ -8,6 +8,8 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
+build = "build.rs"
+
 [lib]
 path = "src/lib.rs"
 
@@ -36,9 +38,57 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 platform-cpal = { path = "../platform-cpal" }
 tray-icon = { version = "0.28", default-features = false }
 
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [dev-dependencies]
 iced_test = "0.14"
 automode = { path = "../automode" }
 
 [lints]
 workspace = true
+
+# Linux packages (plan 18): `cargo deb -p open-surround`,
+# `cargo generate-rpm -p crates/app`. Icons are generated into
+# target/icons by packaging/icon.py first.
+[package.metadata.deb]
+name = "open-surround"
+maintainer = "Ben <noreply@github.com>"
+copyright = "Open Surround contributors, AGPL-3.0-only"
+license-file = ["../../LICENSE", "0"]
+extended-description = "Spatial (Atmos-like) sound for headphones and speakers. Adds an Open Surround output device; stereo up to 7.1.4 is rendered binaurally or to speakers, with parametric and dynamic EQ and per-app Auto mode."
+section = "sound"
+priority = "optional"
+depends = "$auto, pulseaudio-utils | pipewire-pulse"
+recommends = "pipewire-pulse | pulseaudio"
+assets = [
+    ["target/release/open-surround", "usr/bin/", "755"],
+    ["../../packaging/linux/org.bennas.opensurround.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/org.bennas.opensurround.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../target/icons/icon-256.png", "usr/share/icons/hicolor/256x256/apps/org.bennas.opensurround.png", "644"],
+    ["../../target/icons/icon-128.png", "usr/share/icons/hicolor/128x128/apps/org.bennas.opensurround.png", "644"],
+    ["../../target/icons/icon-64.png", "usr/share/icons/hicolor/64x64/apps/org.bennas.opensurround.png", "644"],
+    ["../../target/icons/icon-48.png", "usr/share/icons/hicolor/48x48/apps/org.bennas.opensurround.png", "644"],
+    ["../../target/icons/icon-32.png", "usr/share/icons/hicolor/32x32/apps/org.bennas.opensurround.png", "644"],
+    ["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/open-surround/", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "open-surround"
+summary = "Spatial (Atmos-like) sound for headphones and speakers"
+license = "AGPL-3.0-only"
+assets = [
+    { source = "target/release/open-surround", dest = "/usr/bin/open-surround", mode = "755" },
+    { source = "packaging/linux/org.bennas.opensurround.desktop", dest = "/usr/share/applications/org.bennas.opensurround.desktop", mode = "644" },
+    { source = "packaging/linux/org.bennas.opensurround.metainfo.xml", dest = "/usr/share/metainfo/org.bennas.opensurround.metainfo.xml", mode = "644" },
+    { source = "target/icons/icon-256.png", dest = "/usr/share/icons/hicolor/256x256/apps/org.bennas.opensurround.png", mode = "644" },
+    { source = "target/icons/icon-128.png", dest = "/usr/share/icons/hicolor/128x128/apps/org.bennas.opensurround.png", mode = "644" },
+    { source = "target/icons/icon-64.png", dest = "/usr/share/icons/hicolor/64x64/apps/org.bennas.opensurround.png", mode = "644" },
+    { source = "target/icons/icon-48.png", dest = "/usr/share/icons/hicolor/48x48/apps/org.bennas.opensurround.png", mode = "644" },
+    { source = "target/icons/icon-32.png", dest = "/usr/share/icons/hicolor/32x32/apps/org.bennas.opensurround.png", mode = "644" },
+    { source = "LICENSE", dest = "/usr/share/licenses/open-surround/LICENSE", mode = "644" },
+    { source = "THIRD_PARTY_NOTICES.md", dest = "/usr/share/doc/open-surround/THIRD_PARTY_NOTICES.md", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+"/usr/bin/pactl" = "*"

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Open Surround</string>
+	<key>CFBundleDisplayName</key>
+	<string>Open Surround</string>
+	<key>CFBundleIdentifier</key>
+	<string>org.bennas.opensurround</string>
+	<key>CFBundleExecutable</key>
+	<string>open-surround</string>
+	<key>CFBundleIconFile</key>
+	<string>OpenSurround</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>15.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.music</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Open Surround reads the sound that apps play to the Open Surround device so it can turn it into spatial audio. Nothing is recorded or sent anywhere.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Free software under the GNU AGPL v3.0. No warranty.</string>
+</dict>
+</plist>

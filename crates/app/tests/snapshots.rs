@@ -97,9 +97,11 @@ fn rich_app() -> App {
     app.rename_buffer = "Warm V-shape".into();
     let playing = vec![
         PlayingApp {
-            id: "cs2".into(),
+            // Process names differ per OS; the Steam library path matches
+            // everywhere (macOS has no native CS2 entry).
+            id: if cfg!(windows) { "cs2.exe" } else { "cs2" }.into(),
             display_name: "Counter-Strike 2".into(),
-            path: None,
+            path: Some("/games/steamapps/common/Counter-Strike Global Offensive/cs2".into()),
             active: true,
         },
         PlayingApp {

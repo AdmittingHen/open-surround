@@ -1,0 +1,4 @@
+#!/bin/sh
+# Load the new audio driver: restart the Core Audio daemon.
+launchctl kickstart -k system/com.apple.audio.coreaudiod 2>/dev/null || killall coreaudiod 2>/dev/null || true
+exit 0

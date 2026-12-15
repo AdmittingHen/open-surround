@@ -1,0 +1,216 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Build every installer, then install, check and uninstall it on a clean
+# runner (plan 18 / 19). Tags (v*) also publish a GitHub release.
+name: Installers
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-22.04 # older glibc: packages run on more distros
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libpulse-dev libxkbcommon-dev libwayland-dev libx11-dev pkg-config libfuse2 desktop-file-utils appstream
+      - name: Release build
+        run: cargo build --release --locked -p open-surround
+      - name: Icons and metadata checks
+        run: |
+          python3 packaging/icon.py target/icons 32 48 64 128 256
+          desktop-file-validate packaging/linux/org.bennas.opensurround.desktop
+          appstreamcli validate --no-net packaging/linux/org.bennas.opensurround.metainfo.xml
+      - name: .deb and .rpm
+        run: |
+          cargo install cargo-deb cargo-generate-rpm --locked
+          cargo deb -p open-surround --no-build -o dist/linux/
+          cargo generate-rpm -p crates/app -o dist/linux/
+      - name: AppImage
+        run: |
+          curl -fsSL -o /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          sudo chmod +x /usr/local/bin/appimagetool
+          packaging/linux/build-appimage.sh "$VERSION" dist/linux
+      - name: Portable tarball
+        run: |
+          mkdir -p "stage/open-surround-$VERSION"
+          cp target/release/open-surround LICENSE THIRD_PARTY_NOTICES.md README.md "stage/open-surround-$VERSION/"
+          tar -C stage -czf "dist/linux/open-surround-$VERSION-linux-x86_64.tar.gz" "open-surround-$VERSION"
+      - name: Smoke test .deb (install → check → remove)
+        run: |
+          sudo apt-get install -y ./dist/linux/*.deb
+          test -x /usr/bin/open-surround
+          test -f /usr/share/applications/org.bennas.opensurround.desktop
+          ldd /usr/bin/open-surround | grep -q "not found" && exit 1 || true
+          sudo apt-get remove -y open-surround
+          test ! -e /usr/bin/open-surround
+      - name: Smoke test .rpm in Fedora
+        run: |
+          docker run --rm -v "$PWD/dist/linux:/pkg" fedora:latest sh -c '
+            dnf install -y /pkg/*.rpm && test -x /usr/bin/open-surround &&
+            ldd /usr/bin/open-surround | grep "not found" && exit 1;
+            rpm -e open-surround && test ! -e /usr/bin/open-surround'
+      - name: Smoke test AppImage
+        run: |
+          cd "$(mktemp -d)"
+          "$GITHUB_WORKSPACE"/dist/linux/*.AppImage --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/open-surround
+          test -x squashfs-root/AppRun
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-linux
+          path: dist/linux/*
+
+  arch:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: makepkg in Arch Linux from this commit
+        run: |
+          V=${{ needs.version.outputs.version }}
+          git archive --prefix="open-surround-$V/" -o "packaging/linux/arch/open-surround-$V.tar.gz" HEAD
+          docker run --rm -v "$PWD/packaging/linux/arch:/build" archlinux:latest bash -c "
+            pacman -Syu --noconfirm --needed base-devel rust python libpulse libxkbcommon wayland libx11 hicolor-icon-theme &&
+            useradd -m builder && cp -r /build /home/builder/pkg && chown -R builder /home/builder/pkg &&
+            cd /home/builder/pkg &&
+            sed -i 's|^source=.*|source=(\"open-surround-$V.tar.gz\")|' PKGBUILD &&
+            su builder -c 'makepkg --noconfirm' &&
+            pacman -U --noconfirm open-surround-*.pkg.tar.zst && test -x /usr/bin/open-surround &&
+            pacman -R --noconfirm open-surround && test ! -e /usr/bin/open-surround"
+
+  windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Release build
+        run: cargo build --release --locked -p open-surround
+      - name: Stage files
+        shell: bash
+        run: |
+          mkdir -p stage dist/windows
+          cp target/release/open-surround.exe stage/
+          cp LICENSE stage/LICENSE.txt
+          cp THIRD_PARTY_NOTICES.md packaging/windows/README.txt packaging/windows/open-surround.ico stage/
+      - name: Installer (.exe, NSIS)
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { choco install nsis -y --no-progress; $env:Path += ";C:\Program Files (x86)\NSIS" }
+          makensis /DVERSION=$env:VERSION /DSRC="$PWD\stage" /DOUT="$PWD\dist\windows\Open-Surround-$env:VERSION-Windows-Setup.exe" packaging/windows/installer.nsi
+      - name: Installer (.msi, WiX)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix build -arch x64 -d Version=$env:VERSION -d Src="$PWD\stage" -o "dist\windows\Open-Surround-$env:VERSION-Windows.msi" packaging/windows/open-surround.wxs
+      - name: Portable zip
+        shell: pwsh
+        run: Compress-Archive -Path stage\* -DestinationPath "dist\windows\Open-Surround-$env:VERSION-Windows-portable.zip"
+      - name: Smoke test .exe installer (silent install → check → uninstall)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\windows\*-Setup.exe
+          Start-Process $setup.FullName -ArgumentList "/S" -Wait
+          if (-not (Test-Path "C:\Program Files\Open Surround\open-surround.exe")) { throw "not installed" }
+          if (-not (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenSurround")) { throw "no uninstall entry" }
+          Start-Process "C:\Program Files\Open Surround\Uninstall.exe" -ArgumentList "/S" -Wait
+          Start-Sleep -Seconds 3
+          if (Test-Path "C:\Program Files\Open Surround\open-surround.exe") { throw "not uninstalled" }
+      - name: Smoke test .msi
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem dist\windows\*.msi).FullName
+          Start-Process msiexec -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+          if (-not (Test-Path "C:\Program Files\Open Surround\open-surround.exe")) { throw "msi not installed" }
+          Start-Process msiexec -ArgumentList "/x `"$msi`" /qn /norestart" -Wait
+          if (Test-Path "C:\Program Files\Open Surround\open-surround.exe") { throw "msi not removed" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-windows
+          path: dist/windows/*
+
+  macos:
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Universal app binary
+        run: |
+          cargo build --release --locked -p open-surround --target aarch64-apple-darwin
+          cargo build --release --locked -p open-surround --target x86_64-apple-darwin
+          mkdir -p dist/macos
+          lipo -create -output dist/open-surround \
+            target/aarch64-apple-darwin/release/open-surround \
+            target/x86_64-apple-darwin/release/open-surround
+          lipo -info dist/open-surround
+      - name: Audio driver (BlackHole fork)
+        run: packaging/macos/build-driver.sh "$PWD/dist/driver"
+      - name: .pkg and .dmg
+        run: packaging/macos/package.sh "$VERSION" dist/open-surround dist/driver dist/macos
+      - name: Smoke test (install → device appears → uninstall)
+        run: |
+          sudo installer -pkg dist/macos/*.pkg -target /
+          test -x "/Applications/Open Surround.app/Contents/MacOS/open-surround"
+          test -d /Library/Audio/Plug-Ins/HAL/OpenSurround.driver
+          sleep 5
+          system_profiler SPAudioDataType | tee /tmp/audio.txt
+          grep -q "Open Surround" /tmp/audio.txt
+          cargo run --release -q -p platform-cpal --example devices | tee /tmp/devices.txt
+          grep -q "Open Surround — 12 ch" /tmp/devices.txt
+          yes | "packaging/macos/uninstall.command"
+          test ! -e "/Applications/Open Surround.app"
+          test ! -e /Library/Audio/Plug-Ins/HAL/OpenSurround.driver
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-macos
+          path: dist/macos/*
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos, arch]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "Open Surround ${GITHUB_REF_NAME}" --generate-notes

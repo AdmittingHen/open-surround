@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Open Surround
+GenericName=Spatial Audio
+Comment=Spatial (Atmos-like) sound for headphones and speakers
+Exec=open-surround
+Icon=org.bennas.opensurround
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=surround;spatial;audio;headphones;equalizer;eq;7.1;atmos;
+StartupNotify=true
+StartupWMClass=open-surround

@@ -4,6 +4,9 @@
 //!
 //! `--minimized` starts in the tray (used for start at login).
 
+// No console window behind the app on Windows release builds.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use open_surround::App;
 
 fn main() -> iced::Result {

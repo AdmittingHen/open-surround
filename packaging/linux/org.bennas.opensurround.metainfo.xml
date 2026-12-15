@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<component type="desktop-application">
+  <id>org.bennas.opensurround</id>
+  <name>Open Surround</name>
+  <summary>Spatial sound for headphones and speakers</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <developer id="org.bennas">
+    <name>Ben</name>
+  </developer>
+  <description>
+    <p>
+      Open Surround adds an "Open Surround" output device. Anything played to
+      it — stereo up to 7.1.4 — is turned into spatial sound for headphones,
+      stereo speakers or a real surround system.
+    </p>
+    <ul>
+      <li>Detects the channel layout and uses a matching interpretation, each with its own sliders</li>
+      <li>Unlimited parametric EQ slots and AutoEq import</li>
+      <li>Music, Game and Movie dynamic EQ presets with an intensity slider</li>
+      <li>Auto mode picks the preset from the app that is playing</li>
+      <li>Shareable JSON presets</li>
+    </ul>
+    <p>Open Surround is not Dolby Atmos and does not decode Dolby or DTS bitstreams.</p>
+  </description>
+  <launchable type="desktop-id">org.bennas.opensurround.desktop</launchable>
+  <url type="homepage">https://github.com/AdmittingHen/open-surround</url>
+  <url type="bugtracker">https://github.com/AdmittingHen/open-surround/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-15"/>
+  </releases>
+</component>
