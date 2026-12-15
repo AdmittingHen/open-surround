@@ -12,12 +12,17 @@
 | M6a — Windows Standard | ✅ Built | WASAPI loopback of VB-Cable / Hi-Fi Cable / Voicemeeter / VAC with capability display and setup steps |
 | M6b — Windows Direct (APO) | ✅ Built, CI-tested in-process | COM APO (endpoint effect) wrapping the engine; settings handed over via `%ProgramData%\OpenSurround\direct.json`; per-device on/off with backup and restore of the device's own effects; tested on Windows CI by driving the COM interfaces and a real attach/detach. Needs a listening test on real hardware |
 | M6c — Windows Advanced | ✅ Built | Scream receiver (UDP, up to 7.1); "Open Surround (Advanced)" 12-channel test-signed driver (Virtual Audio Driver fork built and signed in CI), installed by the app (SetupAPI root device + pnputil), removed on uninstall. Loading it needs test signing, which CI can't enable, so it needs a run on real hardware |
-| M7 — Installers & releases | ✅ Built | Windows NSIS .exe + .msi + portable zip; macOS .pkg + .dmg; Linux .deb, .rpm, AppImage, tarball, Arch PKGBUILD; install/uninstall smoke tests; `v*` tags publish a release. Flatpak still to do |
+| M7 — Installers & releases | ✅ Built | Windows NSIS .exe + .msi + portable zip; macOS .pkg + .dmg; Linux .deb, .rpm, AppImage, Flatpak (with its own pactl), tarball, Arch PKGBUILD; every package is installed, checked and removed on a clean CI runner; pushing a `v*` tag publishes a GitHub release with all of them |
 | M8 — Tuning | ⏳ | |
+
+## How to publish a release
+Push a version tag, e.g. `git tag v0.1.0 && git push origin v0.1.0`. The Installers workflow builds everything, smoke-tests it and creates the GitHub release.
 
 ## Needs the owner's hardware
 - Listening tests on real headphones/speakers (CI has no audio hardware).
-- Windows: a run with VB-Cable installed to confirm loopback capture end to end.
+- Windows Standard: a run with VB-Cable installed to confirm loopback capture end to end.
+- Windows Direct: turning it on for real headphones/speakers (CI only drives the APO in-process).
+- Windows Advanced: the test-signed driver needs test signing on, which CI can't enable.
 - macOS: first launch of the unsigned app (right-click → Open) and the microphone permission prompt.
 
 ## Known gaps (tracked)
