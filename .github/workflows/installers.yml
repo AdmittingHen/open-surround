@@ -84,6 +84,31 @@ jobs:
           name: installers-linux
           path: dist/linux/*
 
+  flatpak:
+    needs: version
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:freedesktop-24.08
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline cargo sources
+        run: |
+          curl -fsSL -o /tmp/gen.py https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
+          python3 -m pip install --quiet --break-system-packages aiohttp toml tomlkit PyYAML || python3 -m pip install --quiet aiohttp toml tomlkit PyYAML
+          python3 /tmp/gen.py Cargo.lock -o packaging/linux/flatpak/cargo-sources.json
+      - uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
+        with:
+          bundle: Open-Surround-${{ needs.version.outputs.version }}-x86_64.flatpak
+          manifest-path: packaging/linux/flatpak/org.bennas.opensurround.yml
+          cache-key: flatpak-builder-${{ github.sha }}
+          upload-artifact: true
+      - name: Smoke test (install → check → uninstall)
+        run: |
+          flatpak install --user -y --noninteractive ./Open-Surround-*.flatpak
+          flatpak run --command=sh org.bennas.opensurround -c 'test -x /app/bin/open-surround && /app/bin/pactl --version'
+          flatpak uninstall --user -y --noninteractive org.bennas.opensurround
+
   arch:
     needs: version
     runs-on: ubuntu-latest
@@ -222,7 +247,7 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos, arch]
+    needs: [linux, windows, macos, arch, flatpak]
     runs-on: ubuntu-latest
     permissions:
       contents: write

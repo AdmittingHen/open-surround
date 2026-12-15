@@ -24,6 +24,13 @@ const PA_BEGIN: &str = "; >>> Open Surround (org.bennas.opensurround): prevent u
 const PA_END: &str = "; <<< Open Surround";
 
 fn config_home() -> Option<PathBuf> {
+    // Inside Flatpak, XDG_CONFIG_HOME points at the app's private folder;
+    // the sound server reads the user's real ~/.config.
+    if std::env::var_os("FLATPAK_ID").is_some() {
+        return std::env::var_os("HOST_XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    }
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))

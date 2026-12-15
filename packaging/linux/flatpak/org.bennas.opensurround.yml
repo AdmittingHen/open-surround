@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Flatpak build of Open Surround (plan 18). CI generates cargo-sources.json
+# from Cargo.lock with flatpak-cargo-generator.py, then runs flatpak-builder.
+app-id: org.bennas.opensurround
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: open-surround
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Creating the Open Surround device and streaming through it.
+  - --socket=pulseaudio
+  # "Prevent system upmix" writes sound-server config in the real ~/.config.
+  - --filesystem=xdg-config/pipewire:create
+  - --filesystem=xdg-config/pulse:create
+  # Start at login.
+  - --filesystem=xdg-config/autostart:create
+  # Tray icon.
+  - --talk-name=org.kde.StatusNotifierWatcher
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+modules:
+  # pactl (the app controls the sound server through it).
+  - name: pactl
+    buildsystem: meson
+    config-opts:
+      - -Ddaemon=false
+      - -Ddoxygen=false
+      - -Dman=false
+      - -Dtests=false
+      - -Ddatabase=simple
+      - -Dbluez5=disabled
+      - -Dgsettings=disabled
+      - -Dx11=disabled
+      - -Dsystemd=disabled
+      - -Davahi=disabled
+      - -Dlirc=disabled
+      - -Dorc=disabled
+      - -Dwebrtc-aec=disabled
+      - -Dfftw=disabled
+      - -Dsoxr=disabled
+      - -Dspeex=disabled
+      - -Dtcpwrap=disabled
+      - -Dudev=disabled
+      - -Dopenssl=disabled
+      - -Djack=disabled
+      - -Dgtk=disabled
+      - -Dasyncns=disabled
+      - -Dalsa=disabled
+      - -Dvalgrind=disabled
+      - -Dglib=disabled
+      - -Ddbus=disabled
+      - -Dgstreamer=disabled
+      - -Doss-output=disabled
+      - -Dconsolekit=disabled
+      - -Delogind=disabled
+    sources:
+      - type: git
+        url: https://gitlab.freedesktop.org/pulseaudio/pulseaudio.git
+        tag: v17.0
+    cleanup:
+      - /include
+      - /lib/pkgconfig
+      - /lib/cmake
+      - /share
+      - /bin/pacat
+      - /bin/pacmd
+      - /bin/padsp
+      - /bin/pamon
+      - /bin/paplay
+      - /bin/parec
+      - /bin/parecord
+      - /bin/pasuspender
+      - /bin/pa-info
+
+  - name: open-surround
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/open-surround/cargo
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline build --release --locked -p open-surround
+      - install -Dm755 target/release/open-surround /app/bin/open-surround
+      - install -Dm644 packaging/linux/org.bennas.opensurround.desktop /app/share/applications/org.bennas.opensurround.desktop
+      - install -Dm644 packaging/linux/org.bennas.opensurround.metainfo.xml /app/share/metainfo/org.bennas.opensurround.metainfo.xml
+      - python3 packaging/icon.py target/icons 32 48 64 128 256
+      - for s in 32 48 64 128 256; do install -Dm644 target/icons/icon-$s.png /app/share/icons/hicolor/${s}x${s}/apps/org.bennas.opensurround.png; done
+      - install -Dm644 LICENSE /app/share/licenses/open-surround/LICENSE
+    sources:
+      - type: dir
+        path: ../../..
+        skip:
+          - target
+          - dist
+          - .flatpak-builder
+      - cargo-sources.json

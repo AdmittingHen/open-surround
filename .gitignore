@@ -2,3 +2,5 @@
 **/*.rs.bk
 .DS_Store
 /dist/
+/packaging/linux/flatpak/cargo-sources.json
+.flatpak-builder/

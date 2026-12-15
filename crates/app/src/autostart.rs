@@ -5,6 +5,16 @@
 use auto_launch::AutoLaunchBuilder;
 
 fn launcher() -> Result<auto_launch::AutoLaunch, String> {
+    // Flatpak: the binary path inside the sandbox means nothing outside it.
+    if let Some(id) = std::env::var_os("FLATPAK_ID") {
+        let id = id.to_string_lossy().into_owned();
+        return AutoLaunchBuilder::new()
+            .set_app_name("Open Surround")
+            .set_app_path("/usr/bin/flatpak")
+            .set_args(&["run", id.as_str(), "--minimized"])
+            .build()
+            .map_err(|e| e.to_string());
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     AutoLaunchBuilder::new()
         .set_app_name("Open Surround")
