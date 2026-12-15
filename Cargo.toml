@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/dsp-core", "crates/layout-detect", "crates/hrtf", "crates/eq", "crates/automode", "crates/presets", "crates/renderers", "crates/runtime", "crates/platform-linux", "crates/render-cli", "crates/app"]
+members = ["crates/dsp-core", "crates/layout-detect", "crates/hrtf", "crates/eq", "crates/automode", "crates/presets", "crates/renderers", "crates/runtime", "crates/platform-linux",
+    "crates/platform-cpal", "crates/render-cli", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"

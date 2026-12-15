@@ -2,8 +2,9 @@
 //! Starting audio on each platform (plan section 5).
 //!
 //! - Linux: PulseAudio / PipeWire-Pulse virtual sink + `PulseBackend`.
-//! - macOS / Windows: their backends land in M5 / M6; until then the UI runs
-//!   on a silent backend so everything else can be used and tested.
+//! - Windows (Standard mode): WASAPI loopback of a third-party virtual cable.
+//! - macOS: capture from the "Open Surround" driver (BlackHole fork).
+//!   Both use `platform-cpal`.
 
 use std::sync::Arc;
 
@@ -117,6 +118,183 @@ pub struct Running {
     pub warning: Option<String>,
 }
 
+/// The device apps play to (shown on the Device screen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VirtualDevice {
+    pub name: String,
+    pub found: bool,
+    /// Channels it carries right now.
+    pub channels: u16,
+    /// Most it can be set to.
+    pub max_channels: u16,
+    /// Recognised third-party product (Windows Standard mode).
+    pub product: Option<String>,
+    pub product_url: Option<String>,
+}
+
+impl VirtualDevice {
+    pub fn linux() -> Self {
+        Self {
+            name: "Open Surround".into(),
+            found: true,
+            channels: 12,
+            max_channels: 12,
+            product: None,
+            product_url: None,
+        }
+    }
+}
+
+/// Which OS the app was built for (drives the Device screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Os {
+    Linux,
+    Windows,
+    MacOs,
+}
+
+pub const OS: Os = if cfg!(windows) {
+    Os::Windows
+} else if cfg!(target_os = "macos") {
+    Os::MacOs
+} else {
+    Os::Linux
+};
+
+/// Name of the macOS driver's device.
+pub const MAC_DEVICE: &str = "Open Surround";
+
+/// The device apps play to, for these settings.
+pub fn virtual_device(settings: &Settings) -> VirtualDevice {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        use platform_cpal::{CaptureSource, cables};
+        let Ok(src) = capture_source(settings) else {
+            let name = if OS == Os::MacOs {
+                MAC_DEVICE.to_owned()
+            } else {
+                settings
+                    .capture_device
+                    .clone()
+                    .unwrap_or_else(|| "No virtual cable found".into())
+            };
+            return VirtualDevice {
+                name,
+                found: false,
+                channels: 0,
+                max_channels: if OS == Os::MacOs { 12 } else { 8 },
+                product: None,
+                product_url: None,
+            };
+        };
+        let channels = platform_cpal::capture_channels(&src).unwrap_or(0);
+        let known = match &src {
+            CaptureSource::Loopback(n) => cables::identify(n),
+            CaptureSource::Input(_) => None,
+        };
+        VirtualDevice {
+            name: src.device_name().to_owned(),
+            found: true,
+            channels,
+            max_channels: known.map_or(12, |k| k.max_channels),
+            product: known.map(|k| k.product.to_owned()),
+            product_url: known.map(|k| k.url.to_owned()),
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = settings;
+        VirtualDevice::linux()
+    }
+}
+
+/// Windows Standard mode: playback devices that look like virtual cables.
+pub fn cable_choices() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        platform_cpal::output_devices()
+            .into_iter()
+            .filter(|d| platform_cpal::cables::identify(&d.name).is_some())
+            .map(|d| d.name)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Every playback device (Windows: the cable picker's "other devices").
+pub fn all_playback_names() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        platform_cpal::output_devices()
+            .into_iter()
+            .map(|d| d.name)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn capture_source(settings: &Settings) -> Result<platform_cpal::CaptureSource, String> {
+    use platform_cpal::CaptureSource;
+    if cfg!(target_os = "macos") {
+        return platform_cpal::input_devices()
+            .into_iter()
+            .find(|d| d.name.contains(MAC_DEVICE))
+            .map(|d| CaptureSource::Input(d.name))
+            .ok_or_else(|| {
+                "The Open Surround audio driver isn't installed. Run the installer again, then restart the Mac.".into()
+            });
+    }
+    match settings.windows_mode {
+        presets::WindowsMode::Standard => {}
+        presets::WindowsMode::Direct => {
+            return Err("Direct mode (APO) is not available in this build yet. Switch to Standard mode on the Device screen.".into());
+        }
+        presets::WindowsMode::AdvancedDriver | presets::WindowsMode::AdvancedScream => {
+            return Err("Advanced mode is not available in this build yet. Switch to Standard mode on the Device screen.".into());
+        }
+    }
+    let outs = platform_cpal::output_devices();
+    if let Some(want) = &settings.capture_device {
+        return outs
+            .iter()
+            .find(|d| &d.name == want)
+            .map(|d| CaptureSource::Loopback(d.name.clone()))
+            .ok_or_else(|| {
+                format!("\"{want}\" was not found. Pick your virtual cable on the Device screen.")
+            });
+    }
+    outs.iter()
+        .find(|d| platform_cpal::cables::identify(&d.name).is_some())
+        .map(|d| CaptureSource::Loopback(d.name.clone()))
+        .ok_or_else(|| {
+            "No virtual cable found. Install VB-Audio Virtual Cable (free), then follow the steps on the Device screen.".into()
+        })
+}
+
+/// Open the OS sound settings (Windows: classic Sound panel, where the
+/// default device and speaker setup live; macOS: Audio MIDI Setup).
+pub fn open_sound_settings() -> Result<(), String> {
+    let r = if cfg!(windows) {
+        std::process::Command::new("control")
+            .arg("mmsys.cpl")
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open")
+            .args(["-a", "Audio MIDI Setup"])
+            .spawn()
+    } else {
+        std::process::Command::new("pavucontrol").spawn()
+    };
+    r.map(|_| ()).map_err(|e| e.to_string())
+}
+
 impl std::fmt::Debug for Running {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Running").finish_non_exhaustive()
@@ -131,6 +309,24 @@ pub fn outputs() -> Vec<OutputChoice> {
         channels: 2,
         sample_rate: 48_000,
     }];
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let skip = |n: &str| {
+            n.contains(MAC_DEVICE)
+                || (cfg!(windows) && platform_cpal::cables::identify(n).is_some())
+        };
+        list.extend(
+            platform_cpal::output_devices()
+                .into_iter()
+                .filter(|d| !skip(&d.name))
+                .map(|d| OutputChoice {
+                    label: format!("{} ({} ch, {} Hz)", d.name, d.channels, d.sample_rate),
+                    id: Some(d.name),
+                    channels: u32::from(d.channels),
+                    sample_rate: d.sample_rate,
+                }),
+        );
+    }
     #[cfg(target_os = "linux")]
     if let Ok(outs) = platform_linux::list_outputs() {
         list.extend(outs.into_iter().map(|o| OutputChoice {
@@ -147,6 +343,7 @@ pub fn outputs() -> Vec<OutputChoice> {
 }
 
 /// Pick the stream sample rate: the chosen output's rate if supported.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
 fn stream_rate(settings: &Settings) -> u32 {
     let rate = outputs()
         .into_iter()
@@ -161,9 +358,6 @@ fn stream_rate(settings: &Settings) -> u32 {
 
 /// Start audio for `settings`.
 pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Running, String> {
-    let rate = stream_rate(settings);
-    let (mut engine, warning) = build_engine(settings, rate);
-    engine.set_eq(eq_settings(settings, preset));
     let host_cfg = HostConfig {
         enabled: settings.enabled,
         ..HostConfig::default()
@@ -171,6 +365,9 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
 
     #[cfg(target_os = "linux")]
     {
+        let rate = stream_rate(settings);
+        let (mut engine, warning) = build_engine(settings, rate);
+        engine.set_eq(eq_settings(settings, preset));
         let sink = platform_linux::VirtualSink::ensure(rate).map_err(|e| e.to_string())?;
         let backend = platform_linux::PulseBackend::new(
             rate,
@@ -187,16 +384,39 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             warning,
         })
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(windows, target_os = "macos"))]
     {
+        let src = capture_source(settings)?;
+        // The engine runs at the capture side's rate; the output stream
+        // converts if the real device differs.
+        let rate = platform_cpal::capture_rate(&src).unwrap_or(48_000);
+        let (mut engine, warning) = build_engine(settings, rate);
+        engine.set_eq(eq_settings(settings, preset));
+        let backend = platform_cpal::CpalBackend::open(platform_cpal::CpalConfig {
+            capture: src,
+            output: settings.output_device.clone(),
+            sample_rate: rate,
+            block: engine.block_frames(),
+            out_channels: engine.output_channels(),
+        })
+        .map_err(|e| e.to_string())?;
+        let controller = Host::spawn(Box::new(backend), engine, host_cfg);
+        Ok(Running {
+            controller,
+            warning,
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        let rate = stream_rate(settings);
+        let (mut engine, warning) = build_engine(settings, rate);
+        engine.set_eq(eq_settings(settings, preset));
         let channels = engine.output_channels();
         let backend = runtime::NullBackend::new(rate, channels);
         let controller = Host::spawn(Box::new(backend), engine, host_cfg);
         Ok(Running {
             controller,
-            warning: Some(warning.unwrap_or_else(|| {
-                "The live audio device for this OS arrives in a later update.".into()
-            })),
+            warning: Some(warning.unwrap_or_else(|| "No audio backend for this OS.".into())),
         })
     }
 }
@@ -230,6 +450,8 @@ pub fn needs_restart(old: &Settings, new: &Settings) -> bool {
         || (old.global.output_mode == OutputMode::SurroundSpeakers)
             != (new.global.output_mode == OutputMode::SurroundSpeakers)
         || old.speaker_layout != new.speaker_layout
+        || old.capture_device != new.capture_device
+        || old.windows_mode != new.windows_mode
 }
 
 /// Linux: system upmix prevention.

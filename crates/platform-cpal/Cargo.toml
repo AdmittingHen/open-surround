@@ -1,0 +1,23 @@
+[package]
+name = "platform-cpal"
+description = "Cross-platform device streaming for Open Surround (Windows WASAPI loopback, macOS CoreAudio) built on cpal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+cpal = "0.18"
+dsp-core = { path = "../dsp-core" }
+layout-detect = { path = "../layout-detect" }
+rtrb = "0.4"
+runtime = { path = "../runtime" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+hrtf = { path = "../hrtf" }
+renderers = { path = "../renderers" }

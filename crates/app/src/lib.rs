@@ -169,6 +169,9 @@ pub enum Message {
     DismissRestart,
     MakeDefaultOutput,
     RefreshOutputs,
+    CaptureDevice(String),
+    WindowsMode(presets::WindowsMode),
+    OpenSoundSettings,
     RestartAudio,
     // Settings / files
     StartAtLogin(bool),
@@ -188,6 +191,12 @@ pub struct App {
     pub status: StatusSnapshot,
     running: Option<Running>,
     pub outputs: Vec<OutputChoice>,
+    /// The device apps play to.
+    pub virtual_device: platform::VirtualDevice,
+    /// OS the Device screen describes (the build's OS; tests override it).
+    pub os: platform::Os,
+    /// Windows: candidate virtual cables (and other playback devices).
+    pub cables: Vec<String>,
     pub playing: Vec<PlayingApp>,
     pub decision: Option<Decision>,
     /// Dynamic preset currently in use (from Auto mode or manual choice).
@@ -256,6 +265,9 @@ impl App {
                 channels: 2,
                 sample_rate: 48_000,
             }],
+            virtual_device: platform::VirtualDevice::linux(),
+            os: platform::OS,
+            cables: Vec::new(),
             playing: Vec::new(),
             decision: None,
             known: KnownApps::builtin(),
@@ -287,7 +299,7 @@ impl App {
         let settings = store.as_ref().map(Store::load).unwrap_or_default();
         let mut app = Self::preview(settings, StatusSnapshot::default());
         app.store = store;
-        app.outputs = platform::outputs();
+        app.refresh_devices();
         app.upmix_prevented = platform::upmix::is_prevented();
         app.autostart_enabled = autostart::is_enabled();
         app.tray = Tray::start(app.tray_queue.clone());
@@ -326,6 +338,18 @@ impl App {
         });
         self.window = Some(id);
         open.discard()
+    }
+
+    fn refresh_devices(&mut self) {
+        self.outputs = platform::outputs();
+        self.virtual_device = platform::virtual_device(&self.settings);
+        let mut cables = platform::cable_choices();
+        for n in platform::all_playback_names() {
+            if !cables.contains(&n) {
+                cables.push(n);
+            }
+        }
+        self.cables = cables;
     }
 
     fn stop_audio(&mut self) {
@@ -801,7 +825,7 @@ impl App {
                     Ok(()) => self.info("Sound server restarted. Upmix setting applied."),
                     Err(e) => self.error(format!("Could not restart the sound server: {e}")),
                 }
-                self.outputs = platform::outputs();
+                self.refresh_devices();
                 self.start_audio();
             }
             Message::DismissRestart => self.restart_pending = false,
@@ -815,7 +839,22 @@ impl App {
                     }
                 }
             }
-            Message::RefreshOutputs => self.outputs = platform::outputs(),
+            Message::RefreshOutputs => self.refresh_devices(),
+            Message::CaptureDevice(name) => {
+                self.settings.capture_device = Some(name);
+                self.changed();
+                self.refresh_devices();
+            }
+            Message::WindowsMode(m) => {
+                self.settings.windows_mode = m;
+                self.changed();
+                self.refresh_devices();
+            }
+            Message::OpenSoundSettings => {
+                if let Err(e) = platform::open_sound_settings() {
+                    self.error(format!("Could not open sound settings: {e}"));
+                }
+            }
             Message::RestartAudio => self.start_audio(),
             Message::StartAtLogin(on) => match autostart::set_enabled(on) {
                 Ok(()) => {

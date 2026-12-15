@@ -231,3 +231,61 @@ fn import_preview_then_confirm() {
     assert_eq!(app.settings.eq_slots.last().unwrap().name, "Imported");
     assert!(app.import_preview.is_none());
 }
+
+#[test]
+fn device_screen_per_os() {
+    use open_surround::platform::{Os, VirtualDevice};
+    use presets::WindowsMode;
+
+    let mut app = rich_app();
+    let _ = app.update(Message::Navigate(Screen::Device));
+
+    // Windows, Standard mode, VB-Cable set to 7.1.
+    app.os = Os::Windows;
+    app.virtual_device = VirtualDevice {
+        name: "CABLE Input (VB-Audio Virtual Cable)".into(),
+        found: true,
+        channels: 8,
+        max_channels: 8,
+        product: Some("VB-Audio Virtual Cable".into()),
+        product_url: Some("https://vb-audio.com/Cable/".into()),
+    };
+    app.cables = vec![
+        "CABLE Input (VB-Audio Virtual Cable)".into(),
+        "Speakers (Realtek(R) Audio)".into(),
+    ];
+    capture(&app, "device-windows-cable");
+
+    // Windows, cable still at stereo: shows how to unlock surround.
+    app.virtual_device.channels = 2;
+    capture(&app, "device-windows-cable-stereo");
+
+    // Windows, nothing installed yet.
+    app.virtual_device = VirtualDevice {
+        name: "No virtual cable found".into(),
+        found: false,
+        channels: 0,
+        max_channels: 8,
+        product: None,
+        product_url: None,
+    };
+    app.cables.clear();
+    capture(&app, "device-windows-no-cable");
+
+    // Windows, Direct mode selected.
+    app.settings.windows_mode = WindowsMode::Direct;
+    capture(&app, "device-windows-direct");
+
+    // macOS with the driver installed.
+    app.settings.windows_mode = WindowsMode::Standard;
+    app.os = Os::MacOs;
+    app.virtual_device = VirtualDevice {
+        name: "Open Surround".into(),
+        found: true,
+        channels: 12,
+        max_channels: 12,
+        product: None,
+        product_url: None,
+    };
+    capture(&app, "device-macos");
+}

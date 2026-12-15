@@ -80,6 +80,9 @@ pub struct Settings {
     /// Linux: stop PipeWire/PulseAudio from upmixing stereo into our device.
     pub prevent_system_upmix: bool,
     pub windows_mode: WindowsMode,
+    /// Windows Standard mode: the virtual cable to capture (`None` = the
+    /// first one found).
+    pub capture_device: Option<String>,
 }
 
 impl Default for Settings {
@@ -111,6 +114,7 @@ impl Default for Settings {
             start_at_login: true,
             prevent_system_upmix: true,
             windows_mode: WindowsMode::Standard,
+            capture_device: None,
         }
     }
 }

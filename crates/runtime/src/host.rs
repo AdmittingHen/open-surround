@@ -367,6 +367,17 @@ fn audio_thread(
     let mut enabled = cfg.enabled;
     let mut last_active = layout_detect::ChannelSet::EMPTY;
     let target = cfg.target_queue_blocks * b;
+    // Drift control: clock drift between devices is tiny (≈5 frames/s at
+    // 100 ppm), so one frame of correction per ~100 ms window is plenty.
+    // Deciding on the window's *average* queue level ignores the swings of
+    // devices that pull in bursts and brief scheduling hiccups.
+    let window = ((0.1 * sr) / b as f32).ceil().max(4.0) as usize;
+    let mut win_sum = 0usize;
+    let mut win_len = 0usize;
+    // Latency shown to the user: the lowest device report per window (some
+    // servers report brief upward spikes when streams start or go idle).
+    let mut lat_min = u64::MAX;
+    let mut lat_len = 0usize;
     status.set_running(true);
     status.set_error(None);
 
@@ -430,23 +441,35 @@ fn audio_thread(
         }
         status.set_meters(&input, out, oc);
 
-        // Drift control: keep the playback queue near its target by dropping
-        // or repeating one frame when it wanders off.
+        // Drift control (see above): at most one frame dropped or repeated
+        // per window, inaudible.
         let mut frames = b;
         if let Some(q) = backend.output_queue_frames() {
-            if q > target + b {
-                frames = b - 1;
-                status.add_adjustment();
-            } else if q < b / 2 {
-                let (head, tail) = output.split_at_mut(b * oc);
-                tail[..oc].copy_from_slice(&head[(b - 1) * oc..]);
-                frames = b + 1;
-                status.add_adjustment();
+            win_sum += q;
+            win_len += 1;
+            if win_len >= window {
+                let mean = win_sum / win_len;
+                win_sum = 0;
+                win_len = 0;
+                if mean > target + b {
+                    frames = b - 1;
+                    status.add_adjustment();
+                } else if mean + b + b / 2 < target {
+                    let (head, tail) = output.split_at_mut(b * oc);
+                    tail[..oc].copy_from_slice(&head[(b - 1) * oc..]);
+                    frames = b + 1;
+                    status.add_adjustment();
+                }
             }
         }
-        let device_us = backend.device_latency_us().unwrap_or(0);
-        let engine_us = (engine.latency_frames() as f64 / f64::from(sr) * 1e6) as u64;
-        status.set_latency_us(engine_us + device_us);
+        lat_min = lat_min.min(backend.device_latency_us().unwrap_or(0));
+        lat_len += 1;
+        if lat_len >= window {
+            let engine_us = (engine.latency_frames() as f64 / f64::from(sr) * 1e6) as u64;
+            status.set_latency_us(engine_us + lat_min);
+            lat_min = u64::MAX;
+            lat_len = 0;
+        }
 
         if let Err(e) = backend.write(&output[..frames * oc]) {
             status.add_xrun();

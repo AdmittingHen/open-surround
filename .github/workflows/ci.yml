@@ -29,7 +29,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Linux system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev pkg-config libpulse-dev pulseaudio pulseaudio-utils
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev pkg-config libpulse-dev pulseaudio pulseaudio-utils libasound2-dev
       - name: Fetch a measured HRTF for the SOFA loader test (not redistributed)
         if: runner.os == 'Linux'
         run: |
@@ -85,13 +85,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install and start a headless PulseAudio
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libpulse-dev pulseaudio pulseaudio-utils libxkbcommon-dev libwayland-dev libx11-dev pkg-config
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libpulse-dev pulseaudio pulseaudio-utils libasound2-dev libasound2-plugins libxkbcommon-dev libwayland-dev libx11-dev pkg-config
           pulseaudio -D --exit-idle-time=-1 -n --load=module-native-protocol-unix --load="module-null-sink sink_name=realout"
           pactl info
       - name: Round trip through the virtual device
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p platform-linux --test live_pulse -- --nocapture
+      - name: Round trip through the cpal stream pair (Windows/macOS code path, via ALSA)
+        env:
+          OPENSURROUND_LIVE_CPAL: "1"
+        run: cargo test -p platform-cpal --test live_cpal -- --nocapture
 
   licenses:
     name: License & advisory check

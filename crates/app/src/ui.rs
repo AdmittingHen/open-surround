@@ -12,11 +12,11 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse,
 };
 use layout_detect::{Channel, Layout};
-use presets::HrtfSetting;
+use presets::{HrtfSetting, WindowsMode};
 use renderers::{LatencyMode, LayoutParams, OutputMode};
 
 use crate::fields::{self, GlobalField, Spec};
-use crate::platform::SPEAKER_LAYOUTS;
+use crate::platform::{Os, SPEAKER_LAYOUTS};
 use crate::{APP_NAME, App, DynField, FilePurpose, Message, NoticeKind, Screen};
 
 const SIDEBAR_WIDTH: f32 = 190.0;
@@ -58,6 +58,12 @@ choice!(HrtfChoice, HrtfSetting, |h| match h {
     ),
 });
 choice!(LayoutChoice, Layout, |l| l.name());
+choice!(WinModeChoice, WindowsMode, |m| match m {
+    WindowsMode::Standard => "Standard — third-party virtual cable",
+    WindowsMode::Direct => "Direct — on the output device (APO)",
+    WindowsMode::AdvancedDriver => "Advanced — Open Surround driver (test signing)",
+    WindowsMode::AdvancedScream => "Advanced — Scream driver (test signing)",
+});
 choice!(BandTypeChoice, BandType, |b| b.label());
 choice!(DirectionChoice, DynamicDirection, |d| match d {
     DynamicDirection::BoostBelow => "Boost when quiet",
@@ -1173,13 +1179,20 @@ fn device(app: &App) -> Element<'_, Message> {
         .align_y(Alignment::Center),
     );
 
-    // Capabilities: the Open Surround device always offers 12 channels on
-    // Linux; other platforms report their device's limits (M5/M6).
-    let max_channels = 12;
+    // Capabilities follow what the virtual device carries right now.
+    let vd = &app.virtual_device;
+    let max_channels = usize::from(if vd.found { vd.channels } else { 0 });
     let mut caps = column![
-        text(format!(
-            "Virtual device: {max_channels} channels (7.1.4), 44.1–96 kHz, 16/24/32-bit"
-        ))
+        text(if vd.found {
+            format!(
+                "{}: {} channels now ({}), 44.1–96 kHz",
+                vd.name,
+                vd.channels,
+                channels_label(vd.channels)
+            )
+        } else {
+            "No virtual device yet — see the setup steps below.".to_owned()
+        })
         .size(13)
     ]
     .spacing(4);
@@ -1189,6 +1202,24 @@ fn device(app: &App) -> Element<'_, Message> {
         grid = grid.push(text(format!("{} {}", if ok { "✓" } else { "✗" }, l.name())).size(13));
     }
     caps = caps.push(grid);
+    if vd.found && usize::from(vd.channels) < 12 {
+        caps = caps.push(
+            text(format!(
+                "Layouts above {} reach Open Surround as their nearest smaller layout.{}",
+                channels_label(vd.channels),
+                if vd.channels < vd.max_channels {
+                    format!(
+                        " This device can be set to {} channels ({}) in the sound settings.",
+                        vd.max_channels,
+                        channels_label(vd.max_channels)
+                    )
+                } else {
+                    String::new()
+                }
+            ))
+            .size(13),
+        );
+    }
 
     let mut col: Column<'_, Message> = column![
         title("Device"),
@@ -1203,6 +1234,7 @@ fn device(app: &App) -> Element<'_, Message> {
             .spacing(10)
         ),
         section("Output", output),
+        virtual_device_section(app),
         section("Capabilities", caps),
     ]
     .spacing(18);
@@ -1227,6 +1259,153 @@ fn device(app: &App) -> Element<'_, Message> {
         ));
     }
     col.into()
+}
+
+fn channels_label(ch: u16) -> &'static str {
+    match ch {
+        0 | 1 => "mono",
+        2 | 3 => "stereo",
+        4 | 5 => "quad",
+        6 | 7 => "5.1",
+        8..=11 => "7.1",
+        _ => "7.1.4",
+    }
+}
+
+fn steps<'a>(items: &[&'a str]) -> Element<'a, Message> {
+    let mut c = column![].spacing(4);
+    for (i, t) in items.iter().enumerate() {
+        c = c.push(text(format!("{}. {t}", i + 1)).size(13));
+    }
+    c.into()
+}
+
+/// How apps reach Open Surround on this OS, and how to set it up.
+fn virtual_device_section(app: &App) -> Element<'_, Message> {
+    let vd = &app.virtual_device;
+    let status = |found: bool, ok: String, missing: String| {
+        text(if found { ok } else { missing })
+            .size(14)
+            .color(if found {
+                Color::from_rgb8(0x7c, 0xd6, 0x9b)
+            } else {
+                Color::from_rgb8(0xf0, 0xa0, 0x60)
+            })
+    };
+    match app.os {
+        Os::Linux => section(
+            "Virtual device",
+            column![
+                status(
+                    true,
+                    "\"Open Surround\" output device (12 channels) is created while the app runs.".into(),
+                    String::new()
+                ),
+                text("Choose it as the output in your system sound settings, or use the button below.").size(13),
+            ]
+            .spacing(8),
+        ),
+        Os::MacOs => section(
+            "Virtual device",
+            column![
+                status(
+                    vd.found,
+                    "Open Surround driver installed (12 channels).".into(),
+                    "The Open Surround driver isn't installed. Run the installer again, then restart the Mac.".into()
+                ),
+                steps(&[
+                    "In System Settings → Sound, choose Open Surround as the output.",
+                    "For surround from games and movies: Audio MIDI Setup → Open Surround → Configure Speakers → choose 5.1, 7.1 or 7.1.4.",
+                    "Pick your headphones or speakers as Open Surround's output device above.",
+                ]),
+                button(text("Open Audio MIDI Setup"))
+                    .style(button::secondary)
+                    .on_press(Message::OpenSoundSettings),
+            ]
+            .spacing(10),
+        ),
+        Os::Windows => {
+            let modes: Vec<WinModeChoice> = [
+                WindowsMode::Standard,
+                WindowsMode::Direct,
+                WindowsMode::AdvancedDriver,
+                WindowsMode::AdvancedScream,
+            ]
+            .into_iter()
+            .map(WinModeChoice)
+            .collect();
+            let mut c = column![
+                row![
+                    text("Mode").width(LABEL_WIDTH),
+                    pick_list(modes, Some(WinModeChoice(app.settings.windows_mode)), |m| {
+                        Message::WindowsMode(m.0)
+                    }),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center)
+            ]
+            .spacing(10);
+            match app.settings.windows_mode {
+                WindowsMode::Standard => {
+                    let current = vd.found.then(|| vd.name.clone());
+                    c = c.push(
+                        row![
+                            text("Virtual cable").width(LABEL_WIDTH),
+                            pick_list(app.cables.clone(), current, Message::CaptureDevice)
+                                .placeholder("No cable found"),
+                            button(text("Refresh"))
+                                .style(button::text)
+                                .on_press(Message::RefreshOutputs),
+                        ]
+                        .spacing(12)
+                        .align_y(Alignment::Center),
+                    );
+                    let stereo_only = vd.found && vd.channels <= 2;
+                    c = c.push(status(
+                        vd.found && !stereo_only,
+                        match &vd.product {
+                            Some(p) => format!(
+                                "Using {} — set to {} channels; supports up to {} ({}).",
+                                p,
+                                vd.channels,
+                                vd.max_channels,
+                                channels_label(vd.max_channels)
+                            ),
+                            None => format!("Using \"{}\" — {} channels.", vd.name, vd.channels),
+                        },
+                        if stereo_only {
+                            format!(
+                                "\"{}\" is set to stereo. Set it to 7.1 (step 3) to get surround from games and movies.",
+                                vd.name
+                            )
+                        } else {
+                            "No virtual cable found yet.".into()
+                        },
+                    ));
+                    c = c.push(steps(&[
+                        "Install a virtual cable. VB-Audio Virtual Cable is free: vb-audio.com/Cable",
+                        "Open Sound settings, and on the Playback tab make \"CABLE Input\" the default device.",
+                        "Select it, click Configure, and choose 7.1 (or 5.1) so games can send surround.",
+                        "Pick your headphones or speakers as Open Surround's output device above.",
+                    ]));
+                    c = c.push(
+                        button(text("Open Sound settings"))
+                            .style(button::secondary)
+                            .on_press(Message::OpenSoundSettings),
+                    );
+                }
+                WindowsMode::Direct => {
+                    c = c.push(text("Processes audio right on your headphones or speakers with an Audio Processing Object — no cable needed. Needs administrator rights to install. Some devices with their own enhancements don't allow it.").size(13));
+                    c = c.push(status(false, String::new(), "Not available in this build yet.".into()));
+                }
+                WindowsMode::AdvancedDriver | WindowsMode::AdvancedScream => {
+                    c = c.push(text("Installs a 12-channel virtual device. Windows only loads it with test signing turned on, which shows a watermark and may conflict with anti-cheat software.").size(13));
+                    c = c.push(status(false, String::new(), "Not available in this build yet.".into()));
+                }
+            }
+            section("Virtual device", c)
+        }
+    }
 }
 
 // ---------------------------------------------------------------- settings
