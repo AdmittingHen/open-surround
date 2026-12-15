@@ -1,0 +1,13 @@
+[package]
+name = "layout-detect"
+description = "Channel-activity layout detection and mono / dual-mono detection for Open Surround"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dsp-core = { path = "../dsp-core" }
+
+[lints]
+workspace = true
