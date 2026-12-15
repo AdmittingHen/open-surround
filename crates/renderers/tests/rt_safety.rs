@@ -22,7 +22,11 @@ fn process_never_allocates() {
         Channel::SideLeft,
         Channel::SideRight,
     ]);
-    for mode in [OutputMode::Headphones, OutputMode::StereoSpeakers, OutputMode::SurroundSpeakers] {
+    for mode in [
+        OutputMode::Headphones,
+        OutputMode::StereoSpeakers,
+        OutputMode::SurroundSpeakers,
+    ] {
         let cfg = EngineConfig {
             speakers,
             ..EngineConfig::new(48_000.0)
@@ -41,7 +45,12 @@ fn process_never_allocates() {
         let mut out = vec![0.0f32; b * e.output_channels()];
         // Walk through several layouts (stereo → 5.1 → 7.1.4 → mono) so
         // layout switches and the mono bypass are covered.
-        let patterns: [&[usize]; 4] = [&[0, 1], &[0, 1, 2, 3, 6, 7], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], &[0, 1]];
+        let patterns: [&[usize]; 4] = [
+            &[0, 1],
+            &[0, 1, 2, 3, 6, 7],
+            &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            &[0, 1],
+        ];
         let mut seed = 1u32;
         for (p, chans) in patterns.iter().enumerate() {
             let mut input = vec![0.0f32; b * 12];
@@ -53,7 +62,11 @@ fn process_never_allocates() {
                     let v = (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5;
                     for (k, &c) in chans.iter().enumerate() {
                         // Last pattern is dual mono (identical L/R).
-                        input[f * 12 + c] = if p == 3 { v } else { v * (1.0 + k as f32 * 0.13).sin() + 0.01 * k as f32 * v };
+                        input[f * 12 + c] = if p == 3 {
+                            v
+                        } else {
+                            v * (1.0 + k as f32 * 0.13).sin() + 0.01 * k as f32 * v
+                        };
                     }
                 }
                 assert_no_alloc(|| {
