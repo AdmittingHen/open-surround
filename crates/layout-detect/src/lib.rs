@@ -362,7 +362,8 @@ impl LayoutDetector {
         // Per-channel energy plus L±R and BL±BR energies, in one pass.
         let mut sum_sq = [0f64; DEVICE_CHANNELS];
         let (mut lr_sum, mut lr_diff, mut b_sum, mut b_diff) = (0f64, 0f64, 0f64, 0f64);
-        for frame in interleaved.chunks_exact(DEVICE_CHANNELS) {
+        let (frames_arr, _) = interleaved.as_chunks::<DEVICE_CHANNELS>();
+        for frame in frames_arr {
             for (acc, &s) in sum_sq.iter_mut().zip(frame) {
                 *acc += f64::from(s) * f64::from(s);
             }

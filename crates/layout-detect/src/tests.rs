@@ -10,7 +10,8 @@ const BLOCK: usize = 480; // 10 ms
 fn signal(active: &[Channel], secs: f32, same: &[(Channel, Channel)]) -> Vec<f32> {
     let frames = (secs * SR) as usize;
     let mut out = vec![0.0f32; frames * DEVICE_CHANNELS];
-    for (n, frame) in out.chunks_exact_mut(DEVICE_CHANNELS).enumerate() {
+    let (frames_arr, _) = out.as_chunks_mut::<DEVICE_CHANNELS>();
+    for (n, frame) in frames_arr.iter_mut().enumerate() {
         let t = n as f32 / SR;
         for &ch in active {
             let src = same
