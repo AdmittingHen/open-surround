@@ -14,12 +14,17 @@
 #![cfg(windows)]
 #![allow(unsafe_code)]
 #![allow(non_snake_case)]
+// COM methods take raw pointers by interface definition; they are checked
+// for null before use and can't be marked `unsafe` (the trait decides).
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+pub mod endpoint;
 
 use apo_core::{DirectConfig, Format, LiveProcessor, Processor, SharedConfig, Slots};
 use windows::Win32::Foundation::{
@@ -169,11 +174,11 @@ fn spawn_watcher(fmt: Format, slots: Arc<Slots>, mut revision: u64) -> Watcher {
             while !flag.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(250));
                 // A processor the audio thread hasn't taken yet: retry.
-                if let Some(p) = waiting.take() {
-                    if let Err(p) = slots.offer_or_return(p) {
-                        waiting = Some(*p);
-                        continue;
-                    }
+                if let Some(p) = waiting.take()
+                    && let Err(p) = slots.offer_or_return(p)
+                {
+                    waiting = Some(*p);
+                    continue;
                 }
                 let now = shared.stamp();
                 if now == stamp {
