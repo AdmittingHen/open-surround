@@ -29,6 +29,12 @@ renderers = { path = "../renderers" }
 runtime = { path = "../runtime" }
 rfd = "0.18"
 auto-launch = "0.6"
+# Only for `--features cpal-check` on Linux; Windows/macOS get it below.
+platform-cpal = { path = "../platform-cpal", optional = true }
+
+[features]
+# Compile the Windows/macOS (cpal) backend code on Linux, for checking.
+cpal-check = ["dep:platform-cpal"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 platform-linux = { path = "../platform-linux" }

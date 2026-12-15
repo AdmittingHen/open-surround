@@ -833,7 +833,7 @@ impl App {
             Message::DismissRestart => self.restart_pending = false,
             Message::MakeDefaultOutput =>
             {
-                #[cfg(target_os = "linux")]
+                #[cfg(pulse_backend)]
                 if let Some(r) = &self.running {
                     match r.sink.make_default() {
                         Ok(()) => self.info("Open Surround is now the default output."),

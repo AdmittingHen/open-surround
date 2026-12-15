@@ -113,10 +113,10 @@ pub fn build_engine(settings: &Settings, rate: u32) -> (Engine, Option<String>) 
 /// Platform resources that must live as long as audio runs.
 pub struct Running {
     pub controller: Controller,
-    #[cfg(target_os = "linux")]
+    #[cfg(pulse_backend)]
     pub sink: platform_linux::VirtualSink,
     /// Capture device name (Windows / macOS).
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(cpal_backend)]
     pub capture: String,
     pub warning: Option<String>,
 }
@@ -169,7 +169,7 @@ pub const MAC_DEVICE: &str = "Open Surround";
 
 /// The device apps play to, for these settings.
 pub fn virtual_device(settings: &Settings) -> VirtualDevice {
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(cpal_backend)]
     {
         use platform_cpal::{CaptureSource, cables};
         if cfg!(windows) && settings.windows_mode == presets::WindowsMode::AdvancedScream {
@@ -205,7 +205,7 @@ pub fn virtual_device(settings: &Settings) -> VirtualDevice {
         let channels = platform_cpal::capture_channels(&src).unwrap_or(0);
         let known = match &src {
             CaptureSource::Loopback(n) => cables::identify(n),
-            CaptureSource::Input(_) => None,
+            CaptureSource::Input(_) | CaptureSource::Scream(_) => None,
         };
         VirtualDevice {
             name: src.device_name().to_owned(),
@@ -216,7 +216,7 @@ pub fn virtual_device(settings: &Settings) -> VirtualDevice {
             product_url: known.map(|k| k.url.to_owned()),
         }
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(cpal_backend))]
     {
         let _ = settings;
         VirtualDevice::linux()
@@ -254,7 +254,7 @@ pub fn all_playback_names() -> Vec<String> {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(cpal_backend)]
 fn capture_source(settings: &Settings) -> Result<platform_cpal::CaptureSource, String> {
     use platform_cpal::CaptureSource;
     if cfg!(target_os = "macos") {
@@ -327,7 +327,7 @@ pub fn outputs() -> Vec<OutputChoice> {
         channels: 2,
         sample_rate: 48_000,
     }];
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(cpal_backend)]
     {
         let skip = |n: &str| {
             n.contains(MAC_DEVICE)
@@ -345,7 +345,7 @@ pub fn outputs() -> Vec<OutputChoice> {
                 }),
         );
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(pulse_backend)]
     if let Ok(outs) = platform_linux::list_outputs() {
         list.extend(outs.into_iter().map(|o| OutputChoice {
             label: format!(
@@ -361,7 +361,7 @@ pub fn outputs() -> Vec<OutputChoice> {
 }
 
 /// Pick the stream sample rate: the chosen output's rate if supported.
-#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+#[cfg_attr(cpal_backend, allow(dead_code))]
 fn stream_rate(settings: &Settings) -> u32 {
     let rate = outputs()
         .into_iter()
@@ -381,7 +381,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
         ..HostConfig::default()
     };
 
-    #[cfg(target_os = "linux")]
+    #[cfg(pulse_backend)]
     {
         let rate = stream_rate(settings);
         let (mut engine, warning) = build_engine(settings, rate);
@@ -402,7 +402,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             warning,
         })
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(cpal_backend)]
     {
         let src = capture_source(settings)?;
         // The engine runs at the capture side's rate; the output stream
@@ -426,7 +426,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             warning,
         })
     }
-    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(cpal_backend, pulse_backend)))]
     {
         let rate = stream_rate(settings);
         let (mut engine, warning) = build_engine(settings, rate);
@@ -446,12 +446,12 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
 pub type AppPoller = Box<dyn FnOnce() -> Vec<PlayingApp> + Send>;
 
 pub fn app_poller(running: &Running) -> AppPoller {
-    #[cfg(target_os = "linux")]
+    #[cfg(pulse_backend)]
     {
         let index = running.sink.index;
         Box::new(move || platform_linux::playing_apps(index).unwrap_or_default())
     }
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(cpal_backend)]
     {
         // Windows: sessions on the captured cable. macOS: processes playing
         // to the Open Surround device.
@@ -479,15 +479,15 @@ pub fn needs_restart(old: &Settings, new: &Settings) -> bool {
 /// Linux: system upmix prevention.
 pub mod upmix {
     pub fn supported() -> bool {
-        cfg!(target_os = "linux")
+        cfg!(pulse_backend)
     }
 
     pub fn is_prevented() -> bool {
-        #[cfg(target_os = "linux")]
+        #[cfg(pulse_backend)]
         {
             platform_linux::upmix::is_prevented()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(pulse_backend))]
         {
             false
         }
@@ -496,11 +496,11 @@ pub mod upmix {
     /// Write the setting; returns true if a sound-server restart is needed to apply it.
     /// Never restarts anything itself — the user is asked first.
     pub fn apply(prevent: bool) -> Result<bool, String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(pulse_backend)]
         {
             platform_linux::upmix::set_prevented(prevent).map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(pulse_backend))]
         {
             let _ = prevent;
             Ok(false)
@@ -510,7 +510,7 @@ pub mod upmix {
 
 /// Restart the system sound server (after the user agreed), then wait for it to come back.
 pub fn restart_sound_server() -> Result<(), String> {
-    #[cfg(target_os = "linux")]
+    #[cfg(pulse_backend)]
     {
         platform_linux::upmix::restart_sound_server()?;
         for _ in 0..50 {
@@ -521,7 +521,7 @@ pub fn restart_sound_server() -> Result<(), String> {
         }
         Err("the sound server did not come back".into())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(pulse_backend))]
     {
         Ok(())
     }

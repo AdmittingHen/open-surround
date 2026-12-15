@@ -2,7 +2,17 @@
 
 Open-source, cross-platform (Windows, macOS, Linux) spatial audio in Rust: an "Atmos-like" virtual surround soundscape for headphones and speakers, with layout-aware processing for stereo up to 7.1.4, unlimited parametric EQ, Music / Game / Movie dynamic EQ and an Auto mode.
 
-> **Status: early development — M0 (offline DSP) done, M1 (live Linux audio) next.** Not usable as a live app yet. See [`docs/PLAN.md`](docs/PLAN.md) for the full specification and [`docs/STATUS.md`](docs/STATUS.md) for progress.
+> **Status: pre-release.** Live audio works on Linux (PulseAudio / PipeWire), Windows (Standard mode with a virtual cable, or Scream) and macOS (Open Surround driver). Installers for all three are built by CI. See [`docs/STATUS.md`](docs/STATUS.md) for progress and [`docs/PLAN.md`](docs/PLAN.md) for the full specification.
+
+## Installing
+
+Download from the [Releases](https://github.com/AdmittingHen/open-surround/releases) page (or the latest **Installers** workflow run):
+
+| OS | Files | First steps |
+|---|---|---|
+| Windows 10/11 | `…-Windows-Setup.exe`, `.msi`, or portable `.zip` | Install [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) (free), make "CABLE Input" the default output and set it to 7.1. The app's Device screen walks through it. SmartScreen may warn: the build isn't signed |
+| macOS 15+ | `…-macOS.dmg` (contains the `.pkg`) | Right-click → Open the first time (unsigned). Choose **Open Surround** as the output in System Settings → Sound |
+| Linux | `.deb`, `.rpm`, `.AppImage`, tarball, or `packaging/linux/arch/PKGBUILD` | Start the app; choose **Open Surround** as the output (or use the button on the Device screen) |
 
 Open Surround is **not** Dolby Atmos and does not decode Dolby or DTS bitstreams. It spatializes decoded multichannel audio sent to its virtual output device.
 
@@ -31,4 +41,4 @@ UI screenshots from the headless tests are written to `target/ui-snapshots/`; CI
 
 Open Surround is licensed under the **GNU Affero General Public License v3.0 only** (`AGPL-3.0-only`) — see [`LICENSE`](LICENSE). It is provided without any warranty; see sections 15 and 16 of the license.
 
-Driver components in `drivers/` are separate programs that keep their upstream licenses; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+The macOS audio driver is built from BlackHole (GPL-3.0) and is a separate program; see [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

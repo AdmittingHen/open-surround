@@ -2,21 +2,25 @@
 
 | Milestone | State | Notes |
 |---|---|---|
-| Repo, CI, license (AGPLv3) | ✅ Done | CI green on Linux, Windows and macOS; license check passes; UI screenshots published to `ui-snapshots/<os>` branches and reviewed on all three OSes |
-| M0 — DSP core offline | ✅ Done | Layout detection (12 layouts, mono/dual-mono/center-only, 6.1); partitioned FFT convolution; built-in spherical-head HRTF (S/M/L) + SOFA loading (verified with MIT KEMAR); per-layout interpreters with all sliders; headphone, stereo-speaker (crosstalk cancellation) and real-speaker (panning, bass management) outputs; room, crossfeed, limiter; `opensurround-render` CLI; 36 golden files; allocation-free audio path. 7.1.4 renders at ~150× real time with 3.7 ms latency |
-| M1 — Linux backend | ⏳ Next | |
-| M2 — GUI shell | 🟡 Started early | iced window with sidebar, Home cards, mono and unsupported-layout banners; headless screenshot tests (5 tests) |
-| M3 — EQ | ⏳ | |
-| M4 — Auto mode | ⏳ | |
-| M5 — macOS | ⏳ | |
-| M6a/b/c — Windows | ⏳ | |
-| M7 — Installers & releases | ⏳ | |
+| Repo, CI, license (AGPLv3) | ✅ Done | Linux, Windows and macOS CI; license check; UI screenshots published to `ui-snapshots/<os>` branches |
+| M0 — DSP core offline | ✅ Done | Layout detection, FFT convolution, built-in + SOFA HRTF, per-layout interpreters and sliders, headphone / stereo-speaker / surround-speaker outputs, room, crossfeed, limiter, `opensurround-render` CLI, 36 golden files, allocation-free audio path |
+| M1 — Linux backend | ✅ Done | 12-channel "Open Surround" device on PulseAudio / PipeWire-Pulse, live runtime (audio thread, filter worker, status), drift control, upmix prevention (asks before restarting the sound server), feedback-loop guard. Live CI test: 9.7 ms latency, 0 dropouts |
+| M2 — GUI | ✅ Done | All seven screens, banners, tray (Linux ksni; Windows/macOS tray-icon), start at login, daemon mode, headless screenshot tests including per-OS Device screens |
+| M3 — EQ | ✅ Done | Unlimited parametric slots, AutoEq import, headphone correction, Music/Game/Movie dynamic EQ with intensity |
+| M4 — Auto mode | ✅ Done | Known-app database + overrides, priority, fallback; app detection on Linux (PulseAudio), Windows (cable audio sessions) and macOS (Core Audio process objects, 14.4+) |
+| M5 — macOS | 🟡 Built, awaiting runner | cpal capture from the "Open Surround" driver (BlackHole fork built in CI, 12 ch, own UUID), .pkg/.dmg. The installer smoke test checks the device appears; macOS runners are often unavailable |
+| M6a — Windows Standard | ✅ Built | WASAPI loopback of VB-Cable / Hi-Fi Cable / Voicemeeter / VAC with capability display and setup steps |
+| M6b — Windows Direct (APO) | ⏳ Next | |
+| M6c — Windows Advanced | 🟡 Scream done | Scream receiver (UDP, up to 7.1) with setup steps; the Open Surround test-signed driver is still to do |
+| M7 — Installers & releases | ✅ Built | Windows NSIS .exe + .msi + portable zip; macOS .pkg + .dmg; Linux .deb, .rpm, AppImage, tarball, Arch PKGBUILD; install/uninstall smoke tests; `v*` tags publish a release. Flatpak still to do |
 | M8 — Tuning | ⏳ | |
 
 ## Needs the owner's hardware
-Nothing yet.
+- Listening tests on real headphones/speakers (CI has no audio hardware).
+- Windows: a run with VB-Cable installed to confirm loopback capture end to end.
+- macOS: first launch of the unsigned app (right-click → Open) and the microphone permission prompt.
 
 ## Known gaps (tracked)
-- HRTF: the built-in analytic head model is the default until a measured set (SADIE II) is license-checked and bundled; users can already load their own `.sofa` files.
+- HRTF: the built-in analytic head model is the default until a measured set (SADIE II) is license-checked and bundled; users can load their own `.sofa` files.
 - Quality-mode upmix uses the same time-domain matrix as low-latency mode; the frequency-domain upmix comes later.
-- Parameter changes rebuild filters on the calling thread; M1 moves this off the audio thread (double-buffered).
+- Scream mode probes the stream for up to 1.5 s when audio starts.
