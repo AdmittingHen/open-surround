@@ -12,9 +12,12 @@ publish = false
 dsp-core = { path = "../dsp-core" }
 hrtf = { path = "../hrtf" }
 layout-detect = { path = "../layout-detect" }
+eq = { path = "../eq" }
+serde = { version = "1", features = ["derive"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
 assert_no_alloc = "1.1"
+serde_json = "1"

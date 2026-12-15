@@ -369,3 +369,41 @@ fn latency_is_within_low_latency_budget() {
     let ms = e.latency_frames() as f32 / SR * 1000.0;
     assert!(ms <= 10.0, "{ms} ms");
 }
+
+#[test]
+fn user_eq_changes_output_and_mono_bypass_skips_it() {
+    use eq::{Band, BandType, ParametricEq};
+    let input = multichannel(&S51, 24_000, 0.1);
+    let (plain, _) = run(&mut engine(dry()), &input);
+    let mut e = engine(dry());
+    e.set_eq(crate::EqSettings {
+        user_eq: Some(ParametricEq {
+            preamp_db: -6.0,
+            bands: vec![Band::new(BandType::Peak, 1000.0, -6.0, 1.0)],
+        }),
+        ..Default::default()
+    });
+    let (eqd, _) = run(&mut e, &input);
+    assert!(
+        energy(&eqd) < 0.5 * energy(&plain),
+        "EQ should lower the level"
+    );
+}
+
+#[test]
+fn params_round_trip_through_json() {
+    let g = GlobalParams {
+        room_mix: 0.3,
+        output_mode: OutputMode::StereoSpeakers,
+        ..GlobalParams::default()
+    };
+    let json = serde_json::to_string(&g).expect("serialize");
+    assert!(json.contains("\"stereo_speakers\""));
+    let back: GlobalParams = serde_json::from_str(&json).expect("parse");
+    assert_eq!(back, g);
+    // Missing fields fall back to defaults; NaN-free clamping on load.
+    let partial: GlobalParams = serde_json::from_str(r#"{"room_mix": 5.0}"#).expect("parse");
+    assert_eq!(partial.clamped().room_mix, 1.0);
+    let lp: LayoutParams = serde_json::from_str(r#"{"front_angle_deg": 45}"#).expect("parse");
+    assert_eq!(lp.front_angle_deg, 45.0);
+}

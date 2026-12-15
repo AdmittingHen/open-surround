@@ -1,0 +1,21 @@
+[package]
+name = "runtime"
+description = "Live audio runtime for Open Surround: audio thread, commands, status and backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+automode = { path = "../automode" }
+dsp-core = { path = "../dsp-core" }
+eq = { path = "../eq" }
+hrtf = { path = "../hrtf" }
+layout-detect = { path = "../layout-detect" }
+renderers = { path = "../renderers" }
+rtrb = "0.4"
+
+[lints]
+workspace = true

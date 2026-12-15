@@ -265,6 +265,12 @@ pub struct DetectorConfig {
     /// BL/BR are treated as a split back-center (6.1) when energy(BL−BR) is at
     /// least this far below energy(BL+BR).
     pub back_center_db: f32,
+    /// Treat channels that are an exact mix of FL/FR (OS upmixing of a stereo
+    /// stream, e.g. PulseAudio remixing) as inactive.
+    pub ignore_derived: bool,
+    /// A channel is "derived" when its residual after fitting it from FL/FR
+    /// is at least this far below its energy.
+    pub derived_db: f32,
 }
 
 impl Default for DetectorConfig {
@@ -276,6 +282,8 @@ impl Default for DetectorConfig {
             mono_clear_secs: 1.0,
             dual_mono_db: 80.0,
             back_center_db: 60.0,
+            ignore_derived: true,
+            derived_db: 50.0,
         }
     }
 }
@@ -303,6 +311,7 @@ pub struct LayoutDetector {
     active_ms: f32,
     dual_mono_ratio: f32,
     back_center_ratio: f32,
+    derived_ratio: f32,
     since_active: [f32; DEVICE_CHANNELS],
     back_center_time: f32,
     mono: bool,
@@ -320,6 +329,7 @@ impl LayoutDetector {
             active_ms: dbfs_to_mean_square(cfg.active_threshold_dbfs),
             dual_mono_ratio: dbfs_to_mean_square(-cfg.dual_mono_db),
             back_center_ratio: dbfs_to_mean_square(-cfg.back_center_db),
+            derived_ratio: dbfs_to_mean_square(-cfg.derived_db),
             since_active: [f32::INFINITY; DEVICE_CHANNELS],
             back_center_time: 0.0,
             mono: false,
@@ -361,13 +371,20 @@ impl LayoutDetector {
 
         // Per-channel energy plus L±R and BL±BR energies, in one pass.
         let mut sum_sq = [0f64; DEVICE_CHANNELS];
+        // Cross terms with FL and FR, to spot channels that are only a mix
+        // of the front pair (system upmixing, see `ignore_derived`).
+        let mut x_l = [0f64; DEVICE_CHANNELS];
+        let mut x_r = [0f64; DEVICE_CHANNELS];
         let (mut lr_sum, mut lr_diff, mut b_sum, mut b_diff) = (0f64, 0f64, 0f64, 0f64);
         let (frames_arr, _) = interleaved.as_chunks::<DEVICE_CHANNELS>();
         for frame in frames_arr {
-            for (acc, &s) in sum_sq.iter_mut().zip(frame) {
-                *acc += f64::from(s) * f64::from(s);
-            }
             let (l, r) = (f64::from(frame[0]), f64::from(frame[1]));
+            for c in 0..DEVICE_CHANNELS {
+                let x = f64::from(frame[c]);
+                sum_sq[c] += x * x;
+                x_l[c] += x * l;
+                x_r[c] += x * r;
+            }
             lr_sum += (l + r) * (l + r);
             lr_diff += (l - r) * (l - r);
             let (bl, br) = (f64::from(frame[4]), f64::from(frame[5]));
@@ -375,10 +392,24 @@ impl LayoutDetector {
             b_diff += (bl - br) * (bl - br);
         }
 
+        // Least-squares fit X ≈ a·FL + b·FR; a near-perfect fit means the
+        // channel was synthesized by the OS mixer from a stereo stream.
+        let (ll, rr, lr) = (sum_sq[0], sum_sq[1], x_l[1]);
+        let det = ll * rr - lr * lr;
+        let derived = |c: usize| -> bool {
+            if !self.cfg.ignore_derived || c < 2 || det <= 1e-12 * ll * rr || sum_sq[c] <= 0.0 {
+                return false;
+            }
+            let a = (x_l[c] * rr - x_r[c] * lr) / det;
+            let b = (x_r[c] * ll - x_l[c] * lr) / det;
+            let residual = sum_sq[c] - (a * x_l[c] + b * x_r[c]);
+            residual <= sum_sq[c] * f64::from(self.derived_ratio)
+        };
+
         let mut active_now = ChannelSet::EMPTY;
         for (i, ch) in Channel::ALL.iter().enumerate() {
             let ms = (sum_sq[i] / frames as f64) as f32;
-            if ms > self.active_ms {
+            if ms > self.active_ms && !derived(i) {
                 active_now = active_now.with(*ch);
                 self.since_active[i] = 0.0;
             } else {

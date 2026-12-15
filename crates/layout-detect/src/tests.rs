@@ -230,3 +230,37 @@ fn every_pattern_snaps_to_some_layout() {
         assert!(snap_to_layout(ChannelSet(mask)).is_some(), "mask {mask:#x}");
     }
 }
+
+#[test]
+fn os_upmixed_stereo_is_still_stereo() {
+    // PulseAudio-style remix: FC = (L+R)/2, rears = copies, sides = copies.
+    let frames = SR as usize;
+    let st = signal(&[FrontLeft, FrontRight], 1.0, &[]);
+    let mut up = st.clone();
+    for f in 0..frames {
+        let (l, r) = (st[f * 12], st[f * 12 + 1]);
+        up[f * 12 + FrontCenter as usize] = 0.5 * (l + r);
+        up[f * 12 + BackLeft as usize] = l;
+        up[f * 12 + BackRight as usize] = r;
+        up[f * 12 + SideLeft as usize] = 0.7 * l;
+        up[f * 12 + SideRight as usize] = 0.7 * r;
+    }
+    let r = run(&mut detector(), &up);
+    assert_eq!(r.layout, Some(Layout::Stereo));
+    assert!(!r.nonstandard);
+
+    // Turning the safety net off shows the fake surround.
+    let cfg = DetectorConfig {
+        ignore_derived: false,
+        ..DetectorConfig::default()
+    };
+    let r = run(&mut LayoutDetector::new(cfg, SR), &up);
+    assert_ne!(r.layout, Some(Layout::Stereo));
+}
+
+#[test]
+fn real_surround_is_not_mistaken_for_upmix() {
+    let all = [FrontLeft, FrontRight, FrontCenter, Lfe, SideLeft, SideRight];
+    let r = run(&mut detector(), &signal(&all, 1.0, &[]));
+    assert_eq!(r.layout, Some(Layout::Surround51));
+}

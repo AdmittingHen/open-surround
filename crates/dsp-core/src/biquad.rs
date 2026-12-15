@@ -7,10 +7,18 @@ use std::f32::consts::PI;
 pub enum FilterKind {
     LowPass,
     HighPass,
-    Peak { gain_db: f32 },
-    LowShelf { gain_db: f32 },
-    HighShelf { gain_db: f32 },
+    Peak {
+        gain_db: f32,
+    },
+    LowShelf {
+        gain_db: f32,
+    },
+    HighShelf {
+        gain_db: f32,
+    },
     Notch,
+    /// Band-pass with 0 dB peak gain.
+    BandPass,
 }
 
 /// Normalized biquad coefficients (`a0 == 1`).
@@ -56,6 +64,7 @@ impl Coeffs {
                 )
             }
             FilterKind::Notch => (1.0, -2.0 * cos, 1.0, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
+            FilterKind::BandPass => (alpha, 0.0, -alpha, 1.0 + alpha, -2.0 * cos, 1.0 - alpha),
             FilterKind::Peak { gain_db } => {
                 let a = 10f32.powf(gain_db / 40.0);
                 (
@@ -179,6 +188,13 @@ mod tests {
         assert!(c.magnitude_db(20.0, SR).abs() < 0.1);
         assert!((c.magnitude_db(1000.0, SR) + 3.01).abs() < 0.1);
         assert!(c.magnitude_db(10_000.0, SR) < -35.0);
+    }
+
+    #[test]
+    fn bandpass_peaks_at_zero_db() {
+        let c = Coeffs::design(FilterKind::BandPass, 1000.0, 2.0, SR);
+        assert!(c.magnitude_db(1000.0, SR).abs() < 0.05);
+        assert!(c.magnitude_db(100.0, SR) < -15.0);
     }
 
     #[test]

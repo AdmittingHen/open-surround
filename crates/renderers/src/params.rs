@@ -3,9 +3,11 @@
 //! "proposed, tunable" starting points for listening tests (M8).
 
 use layout_detect::Layout;
+use serde::{Deserialize, Serialize};
 
 /// How the result is played back (plan section 2, "Output modes").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OutputMode {
     /// Binaural HRTF rendering to two ears.
     #[default]
@@ -17,7 +19,8 @@ pub enum OutputMode {
 }
 
 /// Block size / upmix trade-off (plan section 12).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LatencyMode {
     /// 128-frame partitions, time-domain upmix.
     #[default]
@@ -36,7 +39,8 @@ impl LatencyMode {
 }
 
 /// Global sliders (apply to every layout).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct GlobalParams {
     /// 0 = plain stereo downmix, 1 = full virtualization.
     pub surround_intensity: f32,
@@ -91,6 +95,30 @@ impl GlobalParams {
     /// Clamp every value into its safe range (plan section 10: imports are
     /// clamped, never trusted).
     pub fn clamped(mut self) -> Self {
+        let d = Self::default();
+        macro_rules! fin { ($($f:ident),*) => { $( if !self.$f.is_finite() { self.$f = d.$f; } )* } }
+        fin!(
+            surround_intensity,
+            room_size,
+            room_mix,
+            virtual_distance_m,
+            height_strength,
+            bass_crossover_hz,
+            crossfeed,
+            output_gain_db,
+            speaker_angle_deg,
+            xtc_strength
+        );
+        for (v, dv) in self.speaker_level_db.iter_mut().zip(d.speaker_level_db) {
+            if !v.is_finite() {
+                *v = dv;
+            }
+        }
+        for (v, dv) in self.speaker_delay_ms.iter_mut().zip(d.speaker_delay_ms) {
+            if !v.is_finite() {
+                *v = dv;
+            }
+        }
         self.surround_intensity = self.surround_intensity.clamp(0.0, 1.0);
         self.room_size = self.room_size.clamp(0.0, 1.0);
         self.room_mix = self.room_mix.clamp(0.0, 1.0);
@@ -113,7 +141,8 @@ impl GlobalParams {
 
 /// Per-layout sliders. One struct covers every family; each layout's panel
 /// shows only the fields listed in [`LayoutParams::fields_for`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LayoutParams {
     // Stereo / 2.1 / 3.0 upmix
     pub center_extraction: f32,
@@ -143,7 +172,7 @@ pub struct LayoutParams {
 }
 
 /// Identifies a slider for UI generation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LayoutField {
     CenterExtraction,
     AmbienceToRear,
@@ -276,6 +305,28 @@ impl LayoutParams {
     }
 
     pub fn clamped(mut self) -> Self {
+        let d = Self::default();
+        macro_rules! fin { ($($f:ident),*) => { $( if !self.$f.is_finite() { self.$f = d.$f; } )* } }
+        fin!(
+            center_extraction,
+            ambience_to_rear,
+            stereo_width,
+            rear_delay_ms,
+            height_synthesis,
+            front_angle_deg,
+            center_level_db,
+            lfe_gain_db,
+            lfe_crossover_hz,
+            surround_angle_deg,
+            side_vs_rear,
+            side_angle_deg,
+            rear_angle_deg,
+            rear_spread,
+            back_center_width_deg,
+            height_elevation_deg,
+            height_level_db,
+            height_spread
+        );
         self.center_extraction = self.center_extraction.clamp(0.0, 1.0);
         self.ambience_to_rear = self.ambience_to_rear.clamp(0.0, 1.0);
         self.stereo_width = self.stereo_width.clamp(0.0, 2.0);

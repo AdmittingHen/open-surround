@@ -12,6 +12,7 @@ use std::sync::Arc;
 use dsp_core::conv::{ConvPlan, FilterSpectra, InputHistory, OutputAccumulator};
 use dsp_core::limiter::Limiter;
 use dsp_core::{DEVICE_CHANNELS, db_to_gain};
+use eq::{DynamicPreset, DynamicProcessor, EqProcessor, ParametricEq};
 use hrtf::HrtfSource;
 use layout_detect::{Channel, ChannelSet, Detection, DetectorConfig, Layout, LayoutDetector};
 
@@ -44,8 +45,80 @@ impl EngineConfig {
     }
 }
 
+/// Current EQ chain settings (kept so processors can be rebuilt when the
+/// output channel count changes).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EqSettings {
+    /// Applied in headphone mode only.
+    pub headphone_correction: Option<ParametricEq>,
+    pub user_eq: Option<ParametricEq>,
+    pub dynamic: Option<DynamicPreset>,
+}
+
 /// Binaural filters for one slot: (left ear, right ear).
-type EarFilters = [FilterSpectra; 2];
+pub type EarFilters = [FilterSpectra; 2];
+/// Filters for all 11 slots of one layout.
+pub type LayoutFilters = Vec<EarFilters>;
+
+/// Longest HRIR the engine accepts, in partitions (64 × block). Histories
+/// are sized for this up front so new filters never need reallocation on the
+/// audio thread.
+pub const MAX_PARTITIONS: usize = 64;
+
+/// Builds binaural filters away from the audio thread (plan section 13).
+#[derive(Clone)]
+pub struct FilterBuilder {
+    hrtf: Arc<dyn HrtfSource>,
+    plan: ConvPlan,
+}
+
+impl std::fmt::Debug for FilterBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilterBuilder")
+            .field("hrtf", &self.hrtf.name())
+            .finish()
+    }
+}
+
+impl FilterBuilder {
+    pub fn hrtf(&self) -> &Arc<dyn HrtfSource> {
+        &self.hrtf
+    }
+
+    /// Same block size, different HRTF. `None` if the sample rates differ.
+    pub fn with_hrtf(&self, hrtf: Arc<dyn HrtfSource>) -> Option<FilterBuilder> {
+        ((hrtf.sample_rate() - self.hrtf.sample_rate()).abs() < 0.5).then(|| FilterBuilder {
+            hrtf,
+            plan: self.plan.clone(),
+        })
+    }
+
+    /// Filters for one layout with the given sliders.
+    pub fn build(&self, layout: Layout, params: &LayoutParams) -> LayoutFilters {
+        let max_len = MAX_PARTITIONS * self.plan.block();
+        positions(layout, params)
+            .iter()
+            .map(|p| {
+                let h = self.hrtf.hrir(p.azimuth_deg, p.elevation_deg);
+                let l = &h.left[..h.left.len().min(max_len)];
+                let r = &h.right[..h.right.len().min(max_len)];
+                [
+                    FilterSpectra::new(&self.plan, l),
+                    FilterSpectra::new(&self.plan, r),
+                ]
+            })
+            .collect()
+    }
+
+    /// Filters for every layout.
+    pub fn build_all(&self, params: &[LayoutParams; 12]) -> Vec<LayoutFilters> {
+        Layout::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, l)| self.build(*l, &params[i]))
+            .collect()
+    }
+}
 
 pub fn layout_index(layout: Layout) -> usize {
     Layout::ALL
@@ -66,13 +139,16 @@ pub struct Engine {
     xtc: Crosstalk,
     speaker_out: SpeakerOut,
     limiter: Limiter,
+    headphone_eq: EqProcessor,
+    user_eq: EqProcessor,
+    dynamic: DynamicProcessor,
+    eq_settings: EqSettings,
     plan: ConvPlan,
     history: Vec<InputHistory>,
     /// `filters[layout][slot]`
     filters: Vec<Vec<EarFilters>>,
     acc: [OutputAccumulator; 2],
     silent_blocks: [usize; SLOTS],
-    max_partitions: usize,
     // Scratch (allocated once).
     inputs: [Vec<f32>; DEVICE_CHANNELS],
     feeds: [Vec<f32>; SLOTS],
@@ -113,12 +189,15 @@ impl Engine {
             xtc: Crosstalk::new(sr),
             speaker_out: SpeakerOut::new(sr, cfg.speakers, &global),
             limiter: Limiter::new(out_channels, sr, CEILING_DB, LOOKAHEAD_MS, 80.0),
+            headphone_eq: EqProcessor::new(sr, out_channels),
+            user_eq: EqProcessor::new(sr, out_channels),
+            dynamic: DynamicProcessor::new(sr, out_channels),
+            eq_settings: EqSettings::default(),
             acc: [OutputAccumulator::new(&plan), OutputAccumulator::new(&plan)],
             history: Vec::new(),
             filters: Vec::new(),
             plan,
             silent_blocks: [usize::MAX / 2; SLOTS],
-            max_partitions: 1,
             inputs: std::array::from_fn(|_| vec![0.0; block]),
             feeds: std::array::from_fn(|_| vec![0.0; block]),
             lfe: vec![0.0; block],
@@ -182,32 +261,77 @@ impl Engine {
         &self.layout_params[layout_index(layout)]
     }
 
-    /// Replace the HRTF (rebuilds every filter). Not real-time safe.
+    /// A builder for filters matching this engine (block size, sample rate).
+    pub fn filter_builder(&self) -> FilterBuilder {
+        FilterBuilder {
+            hrtf: self.hrtf.clone(),
+            plan: self.plan.clone(),
+        }
+    }
+
+    /// A builder for a different HRTF (e.g. one the user just picked).
     ///
     /// # Panics
     /// If the HRTF's sample rate differs from the engine's.
-    pub fn set_hrtf(&mut self, hrtf: Arc<dyn HrtfSource>) {
+    pub fn filter_builder_for(&self, hrtf: Arc<dyn HrtfSource>) -> FilterBuilder {
         assert!(
             (hrtf.sample_rate() - self.cfg.sample_rate).abs() < 0.5,
             "HRTF sample rate {} must match engine rate {}",
             hrtf.sample_rate(),
             self.cfg.sample_rate
         );
-        self.hrtf = hrtf;
-        self.filters = Layout::ALL.iter().map(|&l| self.build_filters(l)).collect();
-        self.rebuild_histories();
+        FilterBuilder {
+            hrtf,
+            plan: self.plan.clone(),
+        }
     }
 
-    /// Change one layout's sliders (rebuilds that layout's filters).
+    /// All layouts' sliders (for building filters elsewhere).
+    pub fn all_layout_params(&self) -> [LayoutParams; 12] {
+        self.layout_params
+    }
+
+    /// Replace the HRTF (rebuilds every filter on this thread). Not
+    /// real-time safe — the live app uses [`Engine::install_hrtf`].
+    pub fn set_hrtf(&mut self, hrtf: Arc<dyn HrtfSource>) {
+        let builder = self.filter_builder_for(hrtf);
+        let filters = builder.build_all(&self.layout_params);
+        self.hrtf = builder.hrtf;
+        self.filters = filters;
+        self.ensure_histories();
+    }
+
+    /// Swap in prebuilt filters for a new HRTF. Real-time safe; returns the
+    /// old HRTF and filters so they can be dropped off the audio thread.
+    pub fn install_hrtf(
+        &mut self,
+        hrtf: Arc<dyn HrtfSource>,
+        filters: Vec<LayoutFilters>,
+    ) -> (Arc<dyn HrtfSource>, Vec<LayoutFilters>) {
+        assert_eq!(filters.len(), 12, "filters for every layout");
+        let old_h = std::mem::replace(&mut self.hrtf, hrtf);
+        let old_f = std::mem::replace(&mut self.filters, filters);
+        (old_h, old_f)
+    }
+
+    /// Change one layout's sliders, building filters on this thread.
     pub fn set_layout_params(&mut self, layout: Layout, params: LayoutParams) {
-        let idx = layout_index(layout);
         let params = params.clamped();
-        let moved = positions(layout, &params) != positions(layout, &self.layout_params[idx]);
-        self.layout_params[idx] = params;
-        if moved {
-            self.filters[idx] = self.build_filters(layout);
-            self.rebuild_histories();
-        }
+        let filters = self.filter_builder().build(layout, &params);
+        drop(self.install_layout(layout, params, filters));
+    }
+
+    /// Swap in one layout's sliders + prebuilt filters. Real-time safe;
+    /// returns the old filters for dropping off the audio thread.
+    pub fn install_layout(
+        &mut self,
+        layout: Layout,
+        params: LayoutParams,
+        filters: LayoutFilters,
+    ) -> LayoutFilters {
+        let idx = layout_index(layout);
+        self.layout_params[idx] = params.clamped();
+        std::mem::replace(&mut self.filters[idx], filters)
     }
 
     /// Change global sliders. Changing the output mode or speaker set changes
@@ -216,15 +340,59 @@ impl Engine {
         let old_channels = self.output_channels();
         self.global = global.clamped();
         if self.output_channels() != old_channels {
-            self.limiter = Limiter::new(
-                self.output_channels(),
-                self.cfg.sample_rate,
-                CEILING_DB,
-                LOOKAHEAD_MS,
-                80.0,
-            );
+            let (n, sr) = (self.output_channels(), self.cfg.sample_rate);
+            self.limiter = Limiter::new(n, sr, CEILING_DB, LOOKAHEAD_MS, 80.0);
+            self.headphone_eq = EqProcessor::new(sr, n);
+            self.user_eq = EqProcessor::new(sr, n);
+            self.dynamic = DynamicProcessor::new(sr, n);
+            let eq = self.eq_settings.clone();
+            self.set_eq(eq);
         }
         self.apply_global();
+    }
+
+    /// Swap the EQ chain and return the previous settings (so they can be
+    /// dropped off the audio thread). Real-time safe.
+    pub fn swap_eq(&mut self, settings: EqSettings) -> EqSettings {
+        let empty = ParametricEq::default();
+        self.headphone_eq
+            .set(settings.headphone_correction.as_ref().unwrap_or(&empty));
+        self.user_eq
+            .set(settings.user_eq.as_ref().unwrap_or(&empty));
+        self.dynamic.set(settings.dynamic.as_ref());
+        std::mem::replace(&mut self.eq_settings, settings)
+    }
+
+    /// Current limiter gain reduction (dB, ≤ 0) for the UI.
+    pub fn limiter_reduction_db(&self) -> f32 {
+        self.limiter.gain_reduction_db()
+    }
+
+    /// Output channel count `global` would produce with this engine's
+    /// speaker configuration (a change needs a new output stream).
+    pub fn channels_for(&self, global: &GlobalParams) -> usize {
+        Self::channel_count(&self.cfg, global)
+    }
+
+    /// Replace the EQ chain (headphone correction → user EQ → dynamic).
+    /// Real-time safe apart from cloning the settings.
+    pub fn set_eq(&mut self, settings: EqSettings) {
+        let empty = ParametricEq::default();
+        self.headphone_eq
+            .set(settings.headphone_correction.as_ref().unwrap_or(&empty));
+        self.user_eq
+            .set(settings.user_eq.as_ref().unwrap_or(&empty));
+        self.dynamic.set(settings.dynamic.as_ref());
+        self.eq_settings = settings;
+    }
+
+    pub fn eq_settings(&self) -> &EqSettings {
+        &self.eq_settings
+    }
+
+    /// Live gain (dB) of each dynamic-EQ band, for UI meters.
+    pub fn dynamic_band_gains_db(&self) -> impl Iterator<Item = f32> + '_ {
+        self.dynamic.band_gains_db()
     }
 
     fn apply_global(&mut self) {
@@ -252,38 +420,19 @@ impl Engine {
         self.xtc.reset();
         self.speaker_out.reset();
         self.limiter.reset();
+        self.headphone_eq.reset();
+        self.user_eq.reset();
+        self.dynamic.reset();
         self.history.iter_mut().for_each(InputHistory::reset);
         self.silent_blocks = [usize::MAX / 2; SLOTS];
         self.crossfeed_state = [0.0; 2];
         self.stopped = None;
     }
 
-    fn build_filters(&self, layout: Layout) -> Vec<EarFilters> {
-        let params = &self.layout_params[layout_index(layout)];
-        positions(layout, params)
-            .iter()
-            .map(|p| {
-                let h = self.hrtf.hrir(p.azimuth_deg, p.elevation_deg);
-                [
-                    FilterSpectra::new(&self.plan, &h.left),
-                    FilterSpectra::new(&self.plan, &h.right),
-                ]
-            })
-            .collect()
-    }
-
-    fn rebuild_histories(&mut self) {
-        let max = self
-            .filters
-            .iter()
-            .flatten()
-            .flat_map(|f| f.iter().map(FilterSpectra::partitions))
-            .max()
-            .unwrap_or(1);
-        if max != self.max_partitions || self.history.is_empty() {
-            self.max_partitions = max;
+    fn ensure_histories(&mut self) {
+        if self.history.is_empty() {
             self.history = (0..SLOTS)
-                .map(|_| InputHistory::new(&self.plan, max))
+                .map(|_| InputHistory::new(&self.plan, MAX_PARTITIONS))
                 .collect();
             self.silent_blocks = [usize::MAX / 2; SLOTS];
         }
@@ -357,6 +506,11 @@ impl Engine {
                 output.iter_mut().for_each(|s| *s *= gain);
             }
         }
+        if self.global.output_mode == OutputMode::Headphones {
+            self.headphone_eq.process(output);
+        }
+        self.user_eq.process(output);
+        self.dynamic.process(output);
         self.limiter.process_interleaved(output);
         det
     }
@@ -396,7 +550,7 @@ impl Engine {
             let silent = feed.iter().all(|s| *s == 0.0);
             if silent {
                 self.silent_blocks[slot] = self.silent_blocks[slot].saturating_add(1);
-                if self.silent_blocks[slot] > self.max_partitions {
+                if self.silent_blocks[slot] > MAX_PARTITIONS {
                     continue; // history is all zeros: nothing to add
                 }
             } else {

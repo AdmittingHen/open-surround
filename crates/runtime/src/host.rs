@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The audio thread and its controller.
+
+// Boxed Vecs are deliberate: commands stay small, and the box carries the
+// replaced data back to the worker thread so the audio thread never frees.
+#![allow(clippy::box_collection)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use dsp_core::DEVICE_CHANNELS;
+use hrtf::HrtfSource;
+use layout_detect::{Channel, Layout};
+use renderers::{Engine, EqSettings, FilterBuilder, GlobalParams, LayoutFilters, LayoutParams};
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::backend::{Backend, BackendError};
+use crate::status::Status;
+
+const COMMAND_CAPACITY: usize = 64;
+
+enum Command {
+    Global(GlobalParams),
+    Eq(Box<EqSettings>),
+    Layout {
+        layout: Layout,
+        params: LayoutParams,
+        filters: Box<LayoutFilters>,
+    },
+    Hrtf {
+        hrtf: Arc<dyn HrtfSource>,
+        filters: Box<Vec<LayoutFilters>>,
+    },
+    StopUntilFormatChanges,
+    Enabled(bool),
+    Reset,
+}
+
+/// Things replaced on the audio thread, dropped on the worker thread.
+enum Garbage {
+    Eq(#[allow(dead_code)] Box<EqSettings>),
+    Filters(#[allow(dead_code)] Box<LayoutFilters>),
+    Hrtf(
+        #[allow(dead_code)] Arc<dyn HrtfSource>,
+        #[allow(dead_code)] Box<Vec<LayoutFilters>>,
+    ),
+}
+
+enum Job {
+    Layout(Layout, LayoutParams),
+    Hrtf(Arc<dyn HrtfSource>),
+    Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HostConfig {
+    /// Start with processing on (off = pass audio through).
+    pub enabled: bool,
+    /// Target playback queue depth in blocks (drift control).
+    pub target_queue_blocks: usize,
+}
+
+impl Default for HostConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target_queue_blocks: 3,
+        }
+    }
+}
+
+/// Error from a [`Controller`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlError {
+    /// The change alters the output channel count: rebuild the host with a
+    /// new backend stream.
+    NeedsRestart,
+    /// The command queue is full (the audio thread is stalled).
+    Busy,
+    /// The audio thread has stopped.
+    Stopped,
+}
+
+impl std::fmt::Display for ControlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ControlError::NeedsRestart => write!(f, "output changed: restarting audio"),
+            ControlError::Busy => write!(f, "audio thread busy"),
+            ControlError::Stopped => write!(f, "audio stopped"),
+        }
+    }
+}
+
+impl std::error::Error for ControlError {}
+
+/// Starts hosts.
+pub struct Host;
+
+impl Host {
+    /// Start processing `backend` through `engine` on a new audio thread.
+    ///
+    /// # Panics
+    /// If the backend's channel count or sample rate does not match the engine.
+    pub fn spawn(backend: Box<dyn Backend>, mut engine: Engine, cfg: HostConfig) -> Controller {
+        assert_eq!(
+            backend.output_channels(),
+            engine.output_channels(),
+            "backend and engine must agree on output channels"
+        );
+        assert!(
+            (backend.sample_rate() as f32 - engine.sample_rate()).abs() < 0.5,
+            "backend and engine must agree on sample rate"
+        );
+        let status = Arc::new(Status::default());
+        status.set_backend(backend.name());
+        status.set_sample_rate(backend.sample_rate());
+        status.set_enabled(cfg.enabled);
+        let (cmd_tx, cmd_rx) = RingBuffer::<Command>::new(COMMAND_CAPACITY);
+        let (garbage_tx, garbage_rx) = RingBuffer::<Garbage>::new(COMMAND_CAPACITY);
+        let stop = Arc::new(AtomicBool::new(false));
+        let builder = engine.filter_builder();
+        let layout_params = engine.all_layout_params();
+        let global = *engine.global();
+        let channels = engine.output_channels();
+        let eq = engine.eq_settings().clone();
+        engine.set_eq(eq);
+
+        let audio = {
+            let status = status.clone();
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("opensurround-audio".into())
+                .spawn(move || audio_thread(backend, engine, cfg, cmd_rx, garbage_tx, status, stop))
+                .expect("spawn audio thread")
+        };
+
+        let producer = Arc::new(Mutex::new(cmd_tx));
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let worker = {
+            let producer = producer.clone();
+            std::thread::Builder::new()
+                .name("opensurround-worker".into())
+                .spawn(move || worker_thread(builder, layout_params, job_rx, producer, garbage_rx))
+                .expect("spawn worker thread")
+        };
+
+        Controller {
+            producer,
+            jobs: job_tx,
+            status,
+            stop,
+            audio: Some(audio),
+            worker: Some(worker),
+            global,
+            channels,
+            layout_params,
+        }
+    }
+}
+
+/// Handle used by the GUI / control code. Dropping it stops audio.
+pub struct Controller {
+    producer: Arc<Mutex<Producer<Command>>>,
+    jobs: mpsc::Sender<Job>,
+    status: Arc<Status>,
+    stop: Arc<AtomicBool>,
+    audio: Option<JoinHandle<Box<dyn Backend>>>,
+    worker: Option<JoinHandle<()>>,
+    global: GlobalParams,
+    channels: usize,
+    layout_params: [LayoutParams; 12],
+}
+
+impl Controller {
+    fn send(&self, cmd: Command) -> Result<(), ControlError> {
+        if self.stop.load(Ordering::Relaxed)
+            || self.audio.as_ref().is_some_and(JoinHandle::is_finished)
+        {
+            return Err(ControlError::Stopped);
+        }
+        self.producer
+            .lock()
+            .expect("producer lock")
+            .push(cmd)
+            .map_err(|_| ControlError::Busy)
+    }
+
+    pub fn status(&self) -> &Arc<Status> {
+        &self.status
+    }
+
+    pub fn global(&self) -> &GlobalParams {
+        &self.global
+    }
+
+    pub fn layout_params(&self, layout: Layout) -> LayoutParams {
+        self.layout_params[renderers::engine::layout_index(layout)]
+    }
+
+    /// Change global sliders. Returns [`ControlError::NeedsRestart`] (and
+    /// changes nothing) when the output channel count would change.
+    pub fn set_global(&mut self, global: GlobalParams) -> Result<(), ControlError> {
+        let global = global.clamped();
+        let new_channels = match global.output_mode {
+            renderers::OutputMode::SurroundSpeakers
+                if self.global.output_mode == renderers::OutputMode::SurroundSpeakers =>
+            {
+                self.channels
+            }
+            renderers::OutputMode::SurroundSpeakers => usize::MAX,
+            _ => 2,
+        };
+        if new_channels != self.channels {
+            return Err(ControlError::NeedsRestart);
+        }
+        self.send(Command::Global(global))?;
+        self.global = global;
+        Ok(())
+    }
+
+    pub fn set_eq(&self, eq: EqSettings) -> Result<(), ControlError> {
+        self.send(Command::Eq(Box::new(eq)))
+    }
+
+    /// Change one layout's sliders; filters are rebuilt on the worker thread
+    /// (rapid slider drags are coalesced).
+    pub fn set_layout(&mut self, layout: Layout, params: LayoutParams) -> Result<(), ControlError> {
+        self.layout_params[renderers::engine::layout_index(layout)] = params.clamped();
+        self.jobs
+            .send(Job::Layout(layout, params.clamped()))
+            .map_err(|_| ControlError::Stopped)
+    }
+
+    /// Switch HRTF (its sample rate must match the stream).
+    pub fn set_hrtf(&self, hrtf: Arc<dyn HrtfSource>) -> Result<(), ControlError> {
+        self.jobs
+            .send(Job::Hrtf(hrtf))
+            .map_err(|_| ControlError::Stopped)
+    }
+
+    pub fn stop_until_format_changes(&self) -> Result<(), ControlError> {
+        self.send(Command::StopUntilFormatChanges)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<(), ControlError> {
+        self.send(Command::Enabled(enabled))
+    }
+
+    pub fn reset(&self) -> Result<(), ControlError> {
+        self.send(Command::Reset)
+    }
+
+    /// Stop audio and return the backend (for reuse or inspection).
+    pub fn shutdown(mut self) -> Option<Box<dyn Backend>> {
+        self.stop_threads()
+    }
+
+    fn stop_threads(&mut self) -> Option<Box<dyn Backend>> {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.jobs.send(Job::Quit);
+        let backend = self.audio.take().and_then(|h| h.join().ok());
+        if let Some(w) = self.worker.take() {
+            let _ = w.join();
+        }
+        backend
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.stop_threads();
+    }
+}
+
+fn worker_thread(
+    mut builder: FilterBuilder,
+    mut params: [LayoutParams; 12],
+    jobs: mpsc::Receiver<Job>,
+    producer: Arc<Mutex<Producer<Command>>>,
+    mut garbage: Consumer<Garbage>,
+) {
+    let push = |cmd: Command| {
+        let mut cmd = cmd;
+        for _ in 0..200 {
+            match producer.lock().expect("producer lock").push(cmd) {
+                Ok(()) => return,
+                Err(rtrb::PushError::Full(c)) => cmd = c,
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    loop {
+        while garbage.pop().is_ok() {}
+        let job = match jobs.recv_timeout(Duration::from_millis(50)) {
+            Ok(j) => j,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // Coalesce: keep only the newest request per layout / HRTF.
+        let mut layouts: Vec<Layout> = Vec::new();
+        let mut hrtf = None;
+        let mut quit = false;
+        for j in std::iter::once(job).chain(jobs.try_iter()) {
+            match j {
+                Job::Layout(l, p) => {
+                    params[renderers::engine::layout_index(l)] = p;
+                    if !layouts.contains(&l) {
+                        layouts.push(l);
+                    }
+                }
+                Job::Hrtf(h) => hrtf = Some(h),
+                Job::Quit => quit = true,
+            }
+        }
+        if quit {
+            break;
+        }
+        if let Some(h) = hrtf
+            && let Some(next) = builder.with_hrtf(h)
+        {
+            builder = next;
+            push(Command::Hrtf {
+                hrtf: builder.hrtf().clone(),
+                filters: Box::new(builder.build_all(&params)),
+            });
+            // The full rebuild already covers pending layout changes.
+            for l in layouts.drain(..) {
+                push(Command::Layout {
+                    layout: l,
+                    params: params[renderers::engine::layout_index(l)],
+                    filters: Box::new(
+                        builder.build(l, &params[renderers::engine::layout_index(l)]),
+                    ),
+                });
+            }
+        }
+        for l in layouts {
+            let p = params[renderers::engine::layout_index(l)];
+            push(Command::Layout {
+                layout: l,
+                params: p,
+                filters: Box::new(builder.build(l, &p)),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audio_thread(
+    mut backend: Box<dyn Backend>,
+    mut engine: Engine,
+    cfg: HostConfig,
+    mut commands: Consumer<Command>,
+    mut garbage: Producer<Garbage>,
+    status: Arc<Status>,
+    stop: Arc<AtomicBool>,
+) -> Box<dyn Backend> {
+    let b = engine.block_frames();
+    let oc = engine.output_channels();
+    let sr = engine.sample_rate();
+    let mut input = vec![0.0f32; b * DEVICE_CHANNELS];
+    // One spare frame for drift correction (duplicate a frame).
+    let mut output = vec![0.0f32; (b + 1) * oc];
+    let mut enabled = cfg.enabled;
+    let mut last_active = layout_detect::ChannelSet::EMPTY;
+    let target = cfg.target_queue_blocks * b;
+    status.set_running(true);
+    status.set_error(None);
+
+    while !stop.load(Ordering::Relaxed) {
+        while let Ok(cmd) = commands.pop() {
+            match cmd {
+                Command::Global(g) => engine.set_global(g),
+                Command::Eq(mut boxed) => {
+                    let old = engine.swap_eq(std::mem::take(&mut *boxed));
+                    *boxed = old;
+                    let _ = garbage.push(Garbage::Eq(boxed));
+                }
+                Command::Layout {
+                    layout,
+                    params,
+                    mut filters,
+                } => {
+                    let new = std::mem::take(&mut *filters);
+                    *filters = engine.install_layout(layout, params, new);
+                    let _ = garbage.push(Garbage::Filters(filters));
+                }
+                Command::Hrtf { hrtf, mut filters } => {
+                    let new = std::mem::take(&mut *filters);
+                    let (old_h, old_f) = engine.install_hrtf(hrtf, new);
+                    *filters = old_f;
+                    let _ = garbage.push(Garbage::Hrtf(old_h, filters));
+                }
+                Command::StopUntilFormatChanges => engine.stop_until_format_changes(last_active),
+                Command::Enabled(e) => {
+                    enabled = e;
+                    status.set_enabled(e);
+                }
+                Command::Reset => engine.reset(),
+            }
+        }
+
+        match backend.read(&mut input) {
+            Ok(()) => {}
+            Err(BackendError::Disconnected(m)) => {
+                status.add_xrun();
+                status.set_error(Some(m));
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            Err(BackendError::Fatal(m)) => {
+                status.set_error(Some(m));
+                break;
+            }
+        }
+
+        let out = &mut output[..b * oc];
+        if enabled {
+            let det = engine.process(&input, out);
+            last_active = det.active;
+            status.set_detection(det.layout, det.mono, det.nonstandard, det.active);
+            status.set_stopped(engine.is_stopped());
+            status.set_dynamic(engine.dynamic_band_gains_db());
+            status.set_limiter_db(engine.limiter_reduction_db());
+        } else {
+            bypass(&input, out, oc);
+        }
+        status.set_meters(&input, out, oc);
+
+        // Drift control: keep the playback queue near its target by dropping
+        // or repeating one frame when it wanders off.
+        let mut frames = b;
+        if let Some(q) = backend.output_queue_frames() {
+            if q > target + b {
+                frames = b - 1;
+                status.add_adjustment();
+            } else if q < b / 2 {
+                let (head, tail) = output.split_at_mut(b * oc);
+                tail[..oc].copy_from_slice(&head[(b - 1) * oc..]);
+                frames = b + 1;
+                status.add_adjustment();
+            }
+        }
+        let device_us = backend.device_latency_us().unwrap_or(0);
+        let engine_us = (engine.latency_frames() as f64 / f64::from(sr) * 1e6) as u64;
+        status.set_latency_us(engine_us + device_us);
+
+        if let Err(e) = backend.write(&output[..frames * oc]) {
+            status.add_xrun();
+            status.set_error(Some(e.to_string()));
+            if matches!(e, BackendError::Fatal(_)) {
+                break;
+            }
+        } else {
+            status.add_block();
+        }
+    }
+    status.set_running(false);
+    backend
+}
+
+/// Processing off: front pair (plus centre) straight through.
+fn bypass(input: &[f32], out: &mut [f32], oc: usize) {
+    let frames = input.len() / DEVICE_CHANNELS;
+    out.iter_mut().for_each(|s| *s = 0.0);
+    for f in 0..frames {
+        let i = &input[f * DEVICE_CHANNELS..(f + 1) * DEVICE_CHANNELS];
+        let c = i[Channel::FrontCenter as usize] * std::f32::consts::FRAC_1_SQRT_2;
+        out[f * oc] = i[0] + c;
+        if oc > 1 {
+            out[f * oc + 1] = i[1] + c;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
