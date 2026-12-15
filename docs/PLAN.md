@@ -509,7 +509,7 @@ Goal: **development happens entirely on GitHub and in the AI's cloud workspace**
 ### 19.2 Workflows (`.github/workflows/`)
 | Workflow | Trigger | Jobs |
 |---|---|---|
-| `ci.yml` | push, PR | Matrix `ubuntu-latest`, `windows-latest`, `macos-latest`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo deny check` (licenses/advisories). |
+| `ci.yml` | push, PR | Matrix `ubuntu-latest`, `windows-latest`, `macos-latest`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace`, `cargo deny check` (licenses/advisories). On pushes to `main`, UI screenshots are also force-pushed to branches `ui-snapshots/<os>` so they can be fetched with plain git (Windows/macOS render with wgpu, Linux with tiny-skia). |
 | `dsp-golden.yml` | push, PR | Runs the offline DSP CLI on `tests/golden/` inputs; uploads output WAVs, spectrogram PNGs and a report as artifacts. |
 | `ui-snapshots.yml` | push, PR | Headless UI snapshot tests with `iced_test` (Simulator/snapshot, tiny-skia renderer, no GPU) on all three OSes; uploads every screen as PNG; fails on unexpected visual diffs; PR comment links the images. |
 | `linux-audio-e2e.yml` | push, PR | Starts headless PipeWire + WirePlumber (and, separately, PulseAudio) on `ubuntu-latest`, launches the app headless, plays test files into the "Open Surround" sink with `pw-play`/`paplay`, records the output sink with `pw-record`, and compares against golden results; measures latency and drift. |
