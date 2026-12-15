@@ -1,12 +1,30 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Open Surround GUI (iced, Elm architecture). Plan section 11.
 //!
-//! The view is a pure function of [`App`] state so it can be snapshot-tested
-//! headlessly (`crates/app/tests/snapshots.rs`).
+//! The app runs as an iced *daemon*: closing the window keeps audio running
+//! and the tray icon re-opens it. The view is a pure function of [`App`]
+//! state, so every screen is snapshot-tested headlessly.
 
-use iced::widget::{button, column, container, row, rule, space, text};
-use iced::{Alignment, Background, Border, Color, Element, Length, Theme};
+pub mod autostart;
+pub mod fields;
+pub mod platform;
+pub mod tray;
+mod ui;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use automode::{AppOverride, Category, Decision, Fallback, KnownApps, Os, PlayingApp};
+use eq::{Band, BandType, DynamicBand, DynamicDirection, DynamicPreset, PresetKind};
+use iced::{Element, Subscription, Task, Theme, window};
 use layout_detect::Layout;
+use presets::{HrtfSetting, NamedEq, PresetData, PresetFile, Settings, Store};
+use renderers::{GlobalParams, LatencyMode, LayoutField, LayoutParams, OutputMode};
+use runtime::StatusSnapshot;
+
+use crate::fields::GlobalField;
+use crate::platform::{OutputChoice, Running};
+use crate::tray::{Tray, TrayEvent, TrayQueue};
 
 /// App ID used on every platform (plan section 2). Never change after release.
 pub const APP_ID: &str = "org.bennas.opensurround";
@@ -48,205 +66,1032 @@ impl Screen {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OutputMode {
-    #[default]
-    Headphones,
-    StereoSpeakers,
-    SurroundSpeakers,
+/// Which file dialog a picked path belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilePurpose {
+    ImportPreset,
+    ExportEqSlot,
+    ExportDynamic,
+    ExportSurround,
+    ExportBundle,
+    HeadphoneEq,
+    Sofa,
 }
 
-impl OutputMode {
-    /// Short name for cards and badges.
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            OutputMode::Headphones => "Headphones",
-            OutputMode::StereoSpeakers => "Stereo speakers",
-            OutputMode::SurroundSpeakers => "Surround speakers",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            OutputMode::Headphones => "Headphones (binaural)",
-            OutputMode::StereoSpeakers => "Stereo speakers",
-            OutputMode::SurroundSpeakers => "Surround speakers",
-        }
-    }
+/// Dynamic-band numeric fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynField {
+    Freq,
+    Q,
+    Threshold,
+    Ratio,
+    Attack,
+    Release,
+    Max,
 }
 
-/// What the audio engine last reported. Filled by the engine in later
-/// milestones; settable directly for tests and previews.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct EngineStatus {
-    pub device_connected: bool,
-    pub layout: Option<Layout>,
-    pub mono: bool,
-    pub nonstandard: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeKind {
+    Info,
+    Error,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct App {
-    pub screen: Screen,
-    pub output_mode: OutputMode,
-    pub status: EngineStatus,
-    pub nonstandard_dismissed: bool,
-    pub stopped_until_format_change: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(Screen),
+    Tick,
+    WindowClosed(window::Id),
+    CloseRequested(window::Id),
+    DismissNotice,
+    // Home
+    SetEnabled(bool),
     DismissNonstandard,
     StopUntilFormatChanges,
+    // Surround
+    Global(GlobalField, f32),
+    SurroundTab(Layout),
+    FollowDetected(bool),
+    LayoutValue(LayoutField, f32),
+    ResetLayout,
+    // EQ
+    EqSelect(usize),
+    EqActive(Option<usize>),
+    EqNew,
+    EqDuplicate,
+    EqDelete,
+    EqRenameInput(String),
+    EqRename,
+    EqPreamp(f32),
+    EqAutoPreamp,
+    BandType(usize, BandType),
+    BandFreqPos(usize, f32),
+    BandGain(usize, f32),
+    BandQ(usize, f32),
+    BandEnabled(usize, bool),
+    BandAdd,
+    BandRemove(usize),
+    HeadphoneClear,
+    // Dynamic
+    DynTab(PresetKind),
+    DynIntensity(f32),
+    DynValue(usize, DynField, f32),
+    DynDirection(usize, DynamicDirection),
+    DynEnabled(usize, bool),
+    DynAdd,
+    DynRemove(usize),
+    DynReset,
+    ManualPreset(Option<PresetKind>),
+    // Auto mode
+    AutoEnabled(bool),
+    PriorityUp(usize),
+    Fallback(Fallback),
+    OverrideInput(String),
+    AddOverride(String, Category),
+    RemoveOverride(usize),
+    AppsPolled(Vec<PlayingApp>),
+    // Device
+    OutputMode(OutputMode),
+    SpeakerLayout(String),
+    VirtualizeMissing(bool),
+    Output(OutputChoice),
+    Latency(LatencyMode),
+    Hrtf(HrtfSetting),
+    PreventUpmix(bool),
+    UpmixApplied(Result<bool, String>),
+    RestartSoundServer,
+    SoundServerRestarted(Result<(), String>),
+    DismissRestart,
+    MakeDefaultOutput,
+    RefreshOutputs,
+    RestartAudio,
+    // Settings / files
+    StartAtLogin(bool),
+    PickFile(FilePurpose),
+    FilePicked(FilePurpose, Option<PathBuf>),
+    ImportConfirm,
+    ImportCancel,
+    ResetAll,
+    Quit,
+}
+
+pub struct App {
+    pub screen: Screen,
+    pub settings: Settings,
+    /// Settings last sent to the audio engine.
+    applied: Settings,
+    pub status: StatusSnapshot,
+    running: Option<Running>,
+    pub outputs: Vec<OutputChoice>,
+    pub playing: Vec<PlayingApp>,
+    pub decision: Option<Decision>,
+    /// Dynamic preset currently in use (from Auto mode or manual choice).
+    pub active_preset: Option<PresetKind>,
+    pub known: KnownApps,
+    pub surround_tab: Layout,
+    pub follow_detected: bool,
+    pub eq_selected: usize,
+    pub rename_buffer: String,
+    pub dyn_tab: PresetKind,
+    pub override_input: String,
+    pub notice: Option<Notice>,
+    /// The upmix setting was written but needs a sound-server restart.
+    pub restart_pending: bool,
+    pub restarting: bool,
+    pub import_preview: Option<PresetFile>,
+    pub nonstandard_dismissed: bool,
+    pub upmix_prevented: bool,
+    pub autostart_enabled: bool,
+    store: Option<Store>,
+    dirty_since: Option<Instant>,
+    ticks: u64,
+    window: Option<window::Id>,
+    tray_queue: TrayQueue,
+    tray: Option<Tray>,
+    polling_apps: bool,
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("screen", &self.screen)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self::preview(Settings::default(), StatusSnapshot::default())
+    }
 }
 
 impl App {
-    pub fn new() -> Self {
-        Self::default()
+    /// An app with no audio, store, tray or window — for tests and previews.
+    pub fn preview(settings: Settings, status: StatusSnapshot) -> Self {
+        let settings = settings.sanitized();
+        Self {
+            screen: Screen::Home,
+            applied: settings.clone(),
+            active_preset: if settings.auto.enabled {
+                None
+            } else {
+                settings.manual_preset
+            },
+            rename_buffer: settings
+                .eq_slots
+                .first()
+                .map(|s| s.name.clone())
+                .unwrap_or_default(),
+            settings,
+            status,
+            running: None,
+            outputs: vec![OutputChoice {
+                id: None,
+                label: "System default output".into(),
+                channels: 2,
+                sample_rate: 48_000,
+            }],
+            playing: Vec::new(),
+            decision: None,
+            known: KnownApps::builtin(),
+            surround_tab: Layout::Surround51,
+            follow_detected: true,
+            eq_selected: 0,
+            dyn_tab: PresetKind::Music,
+            override_input: String::new(),
+            notice: None,
+            restart_pending: false,
+            restarting: false,
+            import_preview: None,
+            nonstandard_dismissed: false,
+            upmix_prevented: false,
+            autostart_enabled: false,
+            store: None,
+            dirty_since: None,
+            ticks: 0,
+            window: None,
+            tray_queue: TrayQueue::default(),
+            tray: None,
+            polling_apps: false,
+        }
     }
 
-    pub fn update(&mut self, message: Message) {
-        match message {
-            Message::Navigate(screen) => self.screen = screen,
-            Message::DismissNonstandard => self.nonstandard_dismissed = true,
-            Message::StopUntilFormatChanges => {
-                self.stopped_until_format_change = true;
-                self.nonstandard_dismissed = true;
+    /// Real start-up: load settings, start audio, tray and the window.
+    pub fn boot() -> (Self, Task<Message>) {
+        let store = Store::user();
+        let settings = store.as_ref().map(Store::load).unwrap_or_default();
+        let mut app = Self::preview(settings, StatusSnapshot::default());
+        app.store = store;
+        app.outputs = platform::outputs();
+        app.upmix_prevented = platform::upmix::is_prevented();
+        app.autostart_enabled = autostart::is_enabled();
+        app.tray = Tray::start(app.tray_queue.clone());
+
+        // Apply the owner's defaults on first run.
+        if app.settings.start_at_login != app.autostart_enabled
+            && autostart::set_enabled(app.settings.start_at_login).is_ok()
+        {
+            app.autostart_enabled = app.settings.start_at_login;
+        }
+        let mut tasks = Vec::new();
+        if platform::upmix::supported() && app.settings.prevent_system_upmix && !app.upmix_prevented
+        {
+            tasks.push(Task::perform(
+                async { platform::upmix::apply(true) },
+                Message::UpmixApplied,
+            ));
+        }
+        app.start_audio();
+        let minimized = std::env::args().any(|a| a == "--minimized");
+        if !minimized || app.tray.is_none() {
+            tasks.push(app.open_window());
+        }
+        (app, Task::batch(tasks))
+    }
+
+    fn open_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.window {
+            return window::gain_focus(id);
+        }
+        let (id, open) = window::open(window::Settings {
+            size: iced::Size::new(1100.0, 720.0),
+            min_size: Some(iced::Size::new(900.0, 600.0)),
+            exit_on_close_request: false,
+            ..window::Settings::default()
+        });
+        self.window = Some(id);
+        open.discard()
+    }
+
+    fn stop_audio(&mut self) {
+        // Dropping stops the audio threads, then unloads the virtual sink.
+        if let Some(r) = self.running.take() {
+            drop(r.controller.shutdown());
+        }
+    }
+
+    fn start_audio(&mut self) {
+        self.stop_audio();
+        match platform::start(&self.settings, self.active_preset) {
+            Ok(r) => {
+                if let Some(w) = &r.warning {
+                    self.notice = Some(Notice {
+                        kind: NoticeKind::Info,
+                        text: w.clone(),
+                    });
+                }
+                self.running = Some(r);
+                self.applied = self.settings.clone();
+            }
+            Err(e) => {
+                self.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: format!("Could not start audio: {e}"),
+                });
             }
         }
     }
 
-    pub fn theme(&self) -> Theme {
+    pub fn title(&self, _id: window::Id) -> String {
+        APP_NAME.into()
+    }
+
+    pub fn theme(&self, _id: window::Id) -> Theme {
         Theme::Dark
     }
 
+    pub fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([
+            iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
+            window::close_requests().map(Message::CloseRequested),
+            window::close_events().map(Message::WindowClosed),
+        ])
+    }
+
+    pub fn view_window(&self, _id: window::Id) -> Element<'_, Message> {
+        self.view()
+    }
+
     pub fn view(&self) -> Element<'_, Message> {
-        let nav = Screen::ALL.iter().fold(
-            column![text(APP_NAME).size(22), space().height(16)].spacing(6),
-            |col, &screen| {
-                let style = if screen == self.screen {
-                    button::primary
-                } else {
-                    button::text
-                };
-                col.push(
-                    button(text(screen.label()))
-                        .width(Length::Fill)
-                        .style(style)
-                        .on_press(Message::Navigate(screen)),
-                )
-            },
-        );
-
-        let sidebar = container(nav.width(180)).padding(16).height(Length::Fill);
-
-        let mut main = column![].spacing(16).padding(24).width(Length::Fill);
-        if let Some(banner) = self.banner() {
-            main = main.push(banner);
-        }
-        main = main.push(match self.screen {
-            Screen::Home => self.home(),
-            other => placeholder(other),
-        });
-
-        row![sidebar, rule::vertical(1), main]
-            .height(Length::Fill)
-            .into()
+        ui::view(self)
     }
 
-    fn banner(&self) -> Option<Element<'_, Message>> {
-        if self.status.mono {
-            return Some(banner(
-                Color::from_rgb8(0x8b, 0x1e, 0x1e),
-                column![
-                    text("Mono audio isn't supported.").size(16),
-                    text(
-                        "Play stereo or multichannel content. Audio is passing through unprocessed."
-                    )
-                    .size(13),
-                ]
-                .spacing(4)
-                .into(),
-            ));
-        }
-        if self.status.nonstandard && !self.nonstandard_dismissed {
-            let layout = self.status.layout.map_or("—", Layout::name);
-            return Some(banner(
-                Color::from_rgb8(0x7a, 0x5a, 0x10),
-                row![
-                    column![
-                        text("Unsupported channel layout detected").size(16),
-                        text(format!("Playing as {layout}. Quality may be reduced.")).size(13),
-                    ]
-                    .spacing(4)
-                    .width(Length::Fill),
-                    button(text("Stop until format changes"))
-                        .style(button::secondary)
-                        .on_press(Message::StopUntilFormatChanges),
-                    button(text("Dismiss"))
-                        .style(button::text)
-                        .on_press(Message::DismissNonstandard),
-                ]
-                .spacing(12)
-                .align_y(Alignment::Center)
-                .into(),
-            ));
-        }
-        None
-    }
-
-    fn home(&self) -> Element<'_, Message> {
-        let device = if self.status.device_connected {
-            "Connected"
+    /// The layout whose sliders the Surround screen shows.
+    pub fn surround_layout(&self) -> Layout {
+        if self.follow_detected {
+            self.status.layout.unwrap_or(self.surround_tab)
         } else {
-            "Not connected"
+            self.surround_tab
+        }
+    }
+
+    fn changed(&mut self) {
+        self.dirty_since = Some(Instant::now());
+        self.sync_audio();
+    }
+
+    /// Send whatever changed since the last sync to the audio engine.
+    fn sync_audio(&mut self) {
+        let Some(running) = &mut self.running else {
+            self.applied = self.settings.clone();
+            return;
         };
-        let layout = self.status.layout.map_or("No audio", Layout::name);
-        column![
-            text("Home").size(28),
-            row![
-                card("Device", device),
-                card("Detected layout", layout),
-                card("Output", self.output_mode.short_label()),
-                card("Auto mode", "Off"),
-            ]
-            .spacing(16),
-        ]
-        .spacing(20)
-        .into()
+        if platform::needs_restart(&self.applied, &self.settings) {
+            self.start_audio();
+            return;
+        }
+        let ctl = &mut running.controller;
+        let (new, old) = (&self.settings, &self.applied);
+        if new.global != old.global && ctl.set_global(new.global).is_err() {
+            self.start_audio();
+            return;
+        }
+        for l in Layout::ALL {
+            let p = new.layout_params(l);
+            if p != old.layout_params(l) {
+                let _ = ctl.set_layout(l, p);
+            }
+        }
+        if new.hrtf != old.hrtf {
+            let rate = self.status.sample_rate.max(8_000) as f32;
+            let (h, warn) = platform::load_hrtf(&new.hrtf, rate);
+            let _ = ctl.set_hrtf(h);
+            if let Some(w) = warn {
+                self.notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: w,
+                });
+            }
+        }
+        if new.enabled != old.enabled {
+            let _ = ctl.set_enabled(new.enabled);
+        }
+        let eq_now = platform::eq_settings(new, self.active_preset);
+        let eq_before = platform::eq_settings(old, self.active_preset);
+        if eq_now != eq_before {
+            let _ = ctl.set_eq(eq_now);
+        }
+        self.applied = self.settings.clone();
+    }
+
+    fn set_preset(&mut self, preset: Option<PresetKind>) {
+        if preset != self.active_preset {
+            self.active_preset = preset;
+            if let Some(r) = &self.running {
+                let _ = r
+                    .controller
+                    .set_eq(platform::eq_settings(&self.settings, preset));
+            }
+        }
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind: NoticeKind::Info,
+            text: text.into(),
+        });
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice {
+            kind: NoticeKind::Error,
+            text: text.into(),
+        });
+    }
+
+    fn current_eq_mut(&mut self) -> Option<&mut NamedEq> {
+        self.settings.eq_slots.get_mut(self.eq_selected)
+    }
+
+    fn dyn_mut(&mut self) -> &mut DynamicPreset {
+        let kind = self.dyn_tab;
+        let idx = self
+            .settings
+            .dynamic_presets
+            .iter()
+            .position(|p| p.kind == kind)
+            .expect("sanitized settings hold every preset");
+        &mut self.settings.dynamic_presets[idx]
+    }
+
+    fn save_now(&mut self) {
+        if let Some(store) = &self.store
+            && let Err(e) = store.save(&self.settings)
+        {
+            self.error(format!("Could not save settings: {e}"));
+        }
+        self.dirty_since = None;
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Navigate(s) => self.screen = s,
+            Message::Tick => return self.tick(),
+            Message::CloseRequested(id) => {
+                if self.tray.is_some() {
+                    self.window = None;
+                    return window::close(id);
+                }
+                return self.quit();
+            }
+            Message::WindowClosed(id) => {
+                if self.window == Some(id) {
+                    self.window = None;
+                }
+                if self.tray.is_none() {
+                    return self.quit();
+                }
+            }
+            Message::DismissNotice => self.notice = None,
+            Message::SetEnabled(e) => {
+                self.settings.enabled = e;
+                self.changed();
+            }
+            Message::DismissNonstandard => self.nonstandard_dismissed = true,
+            Message::StopUntilFormatChanges => {
+                self.nonstandard_dismissed = true;
+                if let Some(r) = &self.running {
+                    let _ = r.controller.stop_until_format_changes();
+                }
+            }
+            Message::Global(f, v) => {
+                f.set(&mut self.settings.global, v);
+                self.changed();
+            }
+            Message::SurroundTab(l) => {
+                self.surround_tab = l;
+                self.follow_detected = false;
+            }
+            Message::FollowDetected(on) => {
+                self.follow_detected = on;
+                if !on {
+                    self.surround_tab = self.status.layout.unwrap_or(self.surround_tab);
+                }
+            }
+            Message::LayoutValue(f, v) => {
+                let l = self.surround_layout();
+                let mut p = self.settings.layout_params(l);
+                fields::layout_set(&mut p, f, v);
+                self.settings.layouts.insert(l.name().into(), p.clamped());
+                self.changed();
+            }
+            Message::ResetLayout => {
+                let l = self.surround_layout();
+                self.settings
+                    .layouts
+                    .insert(l.name().into(), LayoutParams::default_for(l));
+                self.changed();
+            }
+            Message::EqSelect(i) => {
+                self.eq_selected = i.min(self.settings.eq_slots.len().saturating_sub(1));
+                self.rename_buffer = self
+                    .settings
+                    .eq_slots
+                    .get(self.eq_selected)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_default();
+            }
+            Message::EqActive(i) => {
+                self.settings.active_eq_slot = i;
+                self.changed();
+            }
+            Message::EqNew => {
+                let n = self.settings.eq_slots.len() + 1;
+                self.settings.eq_slots.push(NamedEq {
+                    name: format!("EQ {n}"),
+                    eq: eq::ParametricEq::default(),
+                });
+                self.eq_selected = self.settings.eq_slots.len() - 1;
+                self.rename_buffer = format!("EQ {n}");
+                self.changed();
+            }
+            Message::EqDuplicate => {
+                if let Some(s) = self.settings.eq_slots.get(self.eq_selected).cloned() {
+                    let name = format!("{} copy", s.name);
+                    self.settings.eq_slots.push(NamedEq {
+                        name: name.clone(),
+                        eq: s.eq,
+                    });
+                    self.eq_selected = self.settings.eq_slots.len() - 1;
+                    self.rename_buffer = name;
+                    self.changed();
+                }
+            }
+            Message::EqDelete => {
+                if self.eq_selected < self.settings.eq_slots.len() {
+                    self.settings.eq_slots.remove(self.eq_selected);
+                    self.settings.active_eq_slot = match self.settings.active_eq_slot {
+                        Some(a) if a == self.eq_selected => None,
+                        Some(a) if a > self.eq_selected => Some(a - 1),
+                        other => other,
+                    };
+                    self.eq_selected = self.eq_selected.saturating_sub(1);
+                    self.rename_buffer = self
+                        .settings
+                        .eq_slots
+                        .get(self.eq_selected)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    self.changed();
+                }
+            }
+            Message::EqRenameInput(s) => self.rename_buffer = s.chars().take(60).collect(),
+            Message::EqRename => {
+                let name = self.rename_buffer.trim().to_owned();
+                if !name.is_empty()
+                    && let Some(s) = self.current_eq_mut()
+                {
+                    s.name = name;
+                    self.changed();
+                }
+            }
+            Message::EqPreamp(v) => {
+                if let Some(s) = self.current_eq_mut() {
+                    s.eq.preamp_db = v;
+                    self.changed();
+                }
+            }
+            Message::EqAutoPreamp => {
+                if let Some(s) = self.current_eq_mut() {
+                    let without = eq::ParametricEq {
+                        preamp_db: 0.0,
+                        bands: s.eq.bands.clone(),
+                    };
+                    s.eq.preamp_db = -without.peak_gain_db(48_000.0).max(0.0);
+                    self.changed();
+                }
+            }
+            Message::BandType(i, t) => self.edit_band(i, |b| b.kind = t),
+            Message::BandFreqPos(i, p) => self.edit_band(i, |b| b.freq_hz = fields::pos_to_freq(p)),
+            Message::BandGain(i, g) => self.edit_band(i, |b| b.gain_db = g),
+            Message::BandQ(i, q) => self.edit_band(i, |b| b.q = q),
+            Message::BandEnabled(i, e) => self.edit_band(i, |b| b.enabled = e),
+            Message::BandAdd => {
+                if let Some(s) = self.current_eq_mut()
+                    && s.eq.bands.len() < eq::MAX_BANDS
+                {
+                    s.eq.bands.push(Band::new(BandType::Peak, 1000.0, 0.0, 1.0));
+                    self.changed();
+                }
+            }
+            Message::BandRemove(i) => {
+                if let Some(s) = self.current_eq_mut()
+                    && i < s.eq.bands.len()
+                {
+                    s.eq.bands.remove(i);
+                    self.changed();
+                }
+            }
+            Message::HeadphoneClear => {
+                self.settings.headphone_correction = None;
+                self.changed();
+            }
+            Message::DynTab(k) => self.dyn_tab = k,
+            Message::DynIntensity(v) => {
+                self.dyn_mut().intensity = v;
+                self.changed();
+            }
+            Message::DynValue(i, f, v) => self.edit_dyn(i, |b| match f {
+                DynField::Freq => b.freq_hz = fields::pos_to_freq(v),
+                DynField::Q => b.q = v,
+                DynField::Threshold => b.threshold_db = v,
+                DynField::Ratio => b.ratio = v,
+                DynField::Attack => b.attack_ms = v,
+                DynField::Release => b.release_ms = v,
+                DynField::Max => b.max_db = v,
+            }),
+            Message::DynDirection(i, d) => self.edit_dyn(i, |b| b.direction = d),
+            Message::DynEnabled(i, e) => self.edit_dyn(i, |b| b.enabled = e),
+            Message::DynAdd => {
+                let p = self.dyn_mut();
+                if p.bands.len() < eq::dynamic::MAX_DYNAMIC_BANDS {
+                    p.bands.push(DynamicBand::new(
+                        1000.0,
+                        1.0,
+                        -30.0,
+                        2.0,
+                        10.0,
+                        200.0,
+                        3.0,
+                        DynamicDirection::BoostBelow,
+                    ));
+                    self.changed();
+                }
+            }
+            Message::DynRemove(i) => {
+                let p = self.dyn_mut();
+                if i < p.bands.len() {
+                    p.bands.remove(i);
+                    self.changed();
+                }
+            }
+            Message::DynReset => {
+                let k = self.dyn_tab;
+                *self.dyn_mut() = DynamicPreset::default_for(k);
+                self.changed();
+            }
+            Message::ManualPreset(p) => {
+                self.settings.manual_preset = p;
+                if !self.settings.auto.enabled {
+                    self.set_preset(p);
+                }
+                self.changed();
+            }
+            Message::AutoEnabled(on) => {
+                self.settings.auto.enabled = on;
+                if !on {
+                    self.decision = None;
+                    self.set_preset(self.settings.manual_preset);
+                }
+                self.changed();
+            }
+            Message::PriorityUp(i) => {
+                if (1..3).contains(&i) {
+                    self.settings.auto.priority.swap(i, i - 1);
+                    self.changed();
+                }
+            }
+            Message::Fallback(f) => {
+                self.settings.auto.fallback = f;
+                self.changed();
+            }
+            Message::OverrideInput(s) => self.override_input = s.chars().take(120).collect(),
+            Message::AddOverride(app, category) => {
+                let app = app.trim().to_owned();
+                if !app.is_empty() {
+                    let o = &mut self.settings.auto.overrides;
+                    o.retain(|x| !x.app.eq_ignore_ascii_case(&app));
+                    o.push(AppOverride { app, category });
+                    self.override_input.clear();
+                    self.changed();
+                    self.redecide();
+                }
+            }
+            Message::RemoveOverride(i) => {
+                if i < self.settings.auto.overrides.len() {
+                    self.settings.auto.overrides.remove(i);
+                    self.changed();
+                    self.redecide();
+                }
+            }
+            Message::AppsPolled(apps) => {
+                self.polling_apps = false;
+                self.playing = apps;
+                self.redecide();
+            }
+            Message::OutputMode(m) => {
+                self.settings.global.output_mode = m;
+                self.changed();
+            }
+            Message::VirtualizeMissing(v) => {
+                self.settings.global.virtualize_missing = v;
+                self.changed();
+            }
+            Message::SpeakerLayout(l) => {
+                self.settings.speaker_layout = l;
+                self.changed();
+            }
+            Message::Output(o) => {
+                self.settings.output_device = o.id;
+                self.changed();
+            }
+            Message::Latency(l) => {
+                self.settings.latency = l;
+                self.changed();
+            }
+            Message::Hrtf(h) => {
+                self.settings.hrtf = h;
+                self.changed();
+            }
+            Message::PreventUpmix(on) => {
+                self.settings.prevent_system_upmix = on;
+                self.dirty_since = Some(Instant::now());
+                return Task::perform(
+                    async move { platform::upmix::apply(on) },
+                    Message::UpmixApplied,
+                );
+            }
+            Message::UpmixApplied(r) => match r {
+                Ok(changed) => {
+                    self.upmix_prevented = platform::upmix::is_prevented();
+                    if changed {
+                        self.restart_pending = true;
+                    }
+                }
+                Err(e) => self.error(format!("Could not change the upmix setting: {e}")),
+            },
+            Message::RestartSoundServer => {
+                self.restarting = true;
+                // Release our stream and virtual sink first so the server can stop cleanly.
+                self.stop_audio();
+                return Task::perform(
+                    async { platform::restart_sound_server() },
+                    Message::SoundServerRestarted,
+                );
+            }
+            Message::SoundServerRestarted(r) => {
+                self.restarting = false;
+                self.restart_pending = false;
+                match r {
+                    Ok(()) => self.info("Sound server restarted. Upmix setting applied."),
+                    Err(e) => self.error(format!("Could not restart the sound server: {e}")),
+                }
+                self.outputs = platform::outputs();
+                self.start_audio();
+            }
+            Message::DismissRestart => self.restart_pending = false,
+            Message::MakeDefaultOutput =>
+            {
+                #[cfg(target_os = "linux")]
+                if let Some(r) = &self.running {
+                    match r.sink.make_default() {
+                        Ok(()) => self.info("Open Surround is now the default output."),
+                        Err(e) => self.error(e.to_string()),
+                    }
+                }
+            }
+            Message::RefreshOutputs => self.outputs = platform::outputs(),
+            Message::RestartAudio => self.start_audio(),
+            Message::StartAtLogin(on) => match autostart::set_enabled(on) {
+                Ok(()) => {
+                    self.settings.start_at_login = on;
+                    self.autostart_enabled = on;
+                    self.dirty_since = Some(Instant::now());
+                }
+                Err(e) => self.error(format!("Could not change start at login: {e}")),
+            },
+            Message::PickFile(purpose) => return pick_file(purpose, self.export_name(purpose)),
+            Message::FilePicked(purpose, Some(path)) => self.file_picked(purpose, path),
+            Message::FilePicked(_, None) => {}
+            Message::ImportConfirm => {
+                if let Some(p) = self.import_preview.take() {
+                    self.apply_import(p);
+                }
+            }
+            Message::ImportCancel => self.import_preview = None,
+            Message::ResetAll => {
+                let keep_login = self.settings.start_at_login;
+                self.settings = Settings {
+                    start_at_login: keep_login,
+                    ..Settings::default()
+                };
+                self.eq_selected = 0;
+                self.changed();
+                self.info("All settings reset to defaults.");
+            }
+            Message::Quit => return self.quit(),
+        }
+        Task::none()
+    }
+
+    fn redecide(&mut self) {
+        if self.settings.auto.enabled
+            && let Some(d) = automode::decide(
+                &self.settings.auto,
+                &self.known,
+                Os::current(),
+                &self.playing,
+            )
+        {
+            self.set_preset(d.preset);
+            self.decision = Some(d);
+        }
+    }
+
+    fn quit(&mut self) -> Task<Message> {
+        if self.dirty_since.is_some() {
+            self.save_now();
+        }
+        self.running = None;
+        iced::exit()
+    }
+
+    fn tick(&mut self) -> Task<Message> {
+        self.ticks += 1;
+        if let Some(r) = &self.running {
+            let snap = r.controller.status().snapshot();
+            if !snap.nonstandard {
+                self.nonstandard_dismissed = false;
+            }
+            self.status = snap;
+        }
+        if self
+            .dirty_since
+            .is_some_and(|t| t.elapsed() > Duration::from_millis(500))
+        {
+            self.save_now();
+        }
+        let mut tasks = Vec::new();
+        for e in self.tray_queue.drain() {
+            match e {
+                TrayEvent::Open => tasks.push(self.open_window()),
+                TrayEvent::Quit => return self.quit(),
+            }
+        }
+        if self.ticks.is_multiple_of(10)
+            && !self.polling_apps
+            && let Some(poll) = self.running.as_ref().map(platform::app_poller)
+        {
+            self.polling_apps = true;
+            tasks.push(Task::perform(async move { poll() }, Message::AppsPolled));
+        }
+        Task::batch(tasks)
+    }
+
+    fn edit_band(&mut self, i: usize, f: impl FnOnce(&mut Band)) {
+        if let Some(b) = self.current_eq_mut().and_then(|s| s.eq.bands.get_mut(i)) {
+            f(b);
+            *b = b.clamped();
+            self.changed();
+        }
+    }
+
+    fn edit_dyn(&mut self, i: usize, f: impl FnOnce(&mut DynamicBand)) {
+        if let Some(b) = self.dyn_mut().bands.get_mut(i) {
+            f(b);
+            *b = b.clamped();
+            self.changed();
+        }
+    }
+
+    fn export_name(&self, purpose: FilePurpose) -> String {
+        let base = match purpose {
+            FilePurpose::ExportEqSlot => self
+                .settings
+                .eq_slots
+                .get(self.eq_selected)
+                .map_or("eq".into(), |s| s.name.clone()),
+            FilePurpose::ExportDynamic => format!("{} dynamic preset", self.dyn_tab.label()),
+            FilePurpose::ExportSurround => format!("{} surround", self.surround_layout().name()),
+            FilePurpose::ExportBundle => "Open Surround settings".into(),
+            _ => String::new(),
+        };
+        let clean: String = base
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        format!("{clean}.json")
+    }
+
+    fn file_picked(&mut self, purpose: FilePurpose, path: PathBuf) {
+        let result: Result<String, String> = match purpose {
+            FilePurpose::ImportPreset => match PresetFile::load(&path) {
+                Ok(p) => {
+                    self.import_preview = Some(p);
+                    return;
+                }
+                Err(e) => Err(e.to_string()),
+            },
+            FilePurpose::ExportEqSlot => match self.settings.eq_slots.get(self.eq_selected) {
+                Some(s) => PresetFile::new(&s.name, PresetData::EqSlot(s.eq.clone()))
+                    .save(&path)
+                    .map(|()| "EQ slot exported.".into())
+                    .map_err(|e| e.to_string()),
+                None => Err("No EQ slot selected.".into()),
+            },
+            FilePurpose::ExportDynamic => {
+                let p = self.settings.dynamic_preset(self.dyn_tab);
+                PresetFile::new(
+                    format!("{} preset", p.kind.label()),
+                    PresetData::DynamicPreset(p),
+                )
+                .save(&path)
+                .map(|()| "Dynamic preset exported.".into())
+                .map_err(|e| e.to_string())
+            }
+            FilePurpose::ExportSurround => {
+                let l = self.surround_layout();
+                PresetFile::new(
+                    format!("{} sliders", l.name()),
+                    PresetData::LayoutSliders {
+                        layout: l.name().into(),
+                        params: self.settings.layout_params(l),
+                    },
+                )
+                .save(&path)
+                .map(|()| "Surround sliders exported.".into())
+                .map_err(|e| e.to_string())
+            }
+            FilePurpose::ExportBundle => PresetFile::new(
+                "Open Surround settings",
+                PresetData::Bundle(Box::new(self.settings.clone())),
+            )
+            .save(&path)
+            .map(|()| "All settings exported.".into())
+            .map_err(|e| e.to_string()),
+            FilePurpose::HeadphoneEq => std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| eq::autoeq::parse(&t).map_err(|e| e.to_string()))
+                .map(|eq| {
+                    let name = path
+                        .file_stem()
+                        .map_or("Headphones".into(), |s| s.to_string_lossy().into_owned());
+                    self.settings.headphone_correction = Some(NamedEq { name, eq });
+                    self.changed();
+                    "Headphone correction loaded.".into()
+                }),
+            FilePurpose::Sofa => {
+                self.settings.hrtf = HrtfSetting::Sofa(path);
+                self.changed();
+                Ok("SOFA file selected.".into())
+            }
+        };
+        match result {
+            Ok(m) => self.info(m),
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Apply a confirmed import (public for tests).
+    pub fn apply_import(&mut self, p: PresetFile) {
+        match p.data {
+            PresetData::EqSlot(eq) => {
+                self.settings.eq_slots.push(NamedEq { name: p.name, eq });
+                self.eq_selected = self.settings.eq_slots.len() - 1;
+            }
+            PresetData::DynamicPreset(d) => {
+                let k = d.kind;
+                if let Some(slot) = self
+                    .settings
+                    .dynamic_presets
+                    .iter_mut()
+                    .find(|x| x.kind == k)
+                {
+                    *slot = d;
+                }
+            }
+            PresetData::LayoutSliders { layout, params } => {
+                self.settings.layouts.insert(layout, params);
+            }
+            PresetData::GlobalSliders(g) => {
+                // Keep the user's output setup; take only the sound sliders.
+                let keep = self.settings.global;
+                self.settings.global = GlobalParams {
+                    output_mode: keep.output_mode,
+                    speaker_level_db: keep.speaker_level_db,
+                    speaker_delay_ms: keep.speaker_delay_ms,
+                    ..g
+                };
+            }
+            PresetData::AppOverrides(list) => {
+                for o in list {
+                    self.settings
+                        .auto
+                        .overrides
+                        .retain(|x| !x.app.eq_ignore_ascii_case(&o.app));
+                    self.settings.auto.overrides.push(o);
+                }
+            }
+            PresetData::Bundle(s) => {
+                let device = self.settings.output_device.clone();
+                self.settings = Settings {
+                    output_device: device,
+                    ..*s
+                };
+            }
+        }
+        self.changed();
+        self.info("Preset imported.");
     }
 }
 
-fn card<'a>(title: &'a str, value: &'a str) -> Element<'a, Message> {
-    container(column![text(title).size(13), text(value).size(20)].spacing(6))
-        .padding(16)
-        .width(Length::Fill)
-        .style(container::rounded_box)
-        .into()
-}
-
-fn banner<'a>(color: Color, content: Element<'a, Message>) -> Element<'a, Message> {
-    container(content)
-        .padding(14)
-        .width(Length::Fill)
-        .style(move |_theme: &Theme| container::Style {
-            background: Some(Background::Color(color)),
-            text_color: Some(Color::WHITE),
-            border: Border {
-                radius: 8.0.into(),
-                ..Border::default()
-            },
-            ..container::Style::default()
-        })
-        .into()
-}
-
-fn placeholder<'a>(screen: Screen) -> Element<'a, Message> {
-    column![
-        text(screen.label()).size(28),
-        text("This screen is built in a later milestone (see docs/PLAN.md).").size(14),
-    ]
-    .spacing(12)
-    .into()
+fn pick_file(purpose: FilePurpose, default_name: String) -> Task<Message> {
+    Task::perform(
+        async move {
+            let d = rfd::AsyncFileDialog::new();
+            let handle = match purpose {
+                FilePurpose::ImportPreset => {
+                    d.add_filter("Open Surround preset", &["json"])
+                        .pick_file()
+                        .await
+                }
+                FilePurpose::HeadphoneEq => {
+                    d.add_filter("AutoEq / Equalizer APO", &["txt"])
+                        .set_title("Choose a ParametricEQ.txt")
+                        .pick_file()
+                        .await
+                }
+                FilePurpose::Sofa => d.add_filter("SOFA HRTF", &["sofa"]).pick_file().await,
+                _ => {
+                    d.add_filter("Open Surround preset", &["json"])
+                        .set_file_name(&default_name)
+                        .save_file()
+                        .await
+                }
+            };
+            handle.map(|h| h.path().to_path_buf())
+        },
+        move |p| Message::FilePicked(purpose, p),
+    )
 }

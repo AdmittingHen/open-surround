@@ -16,11 +16,25 @@ name = "open-surround"
 path = "src/main.rs"
 
 [dependencies]
-iced = { version = "0.14", features = ["fira-sans"] }
+iced = { version = "0.14", features = ["fira-sans", "canvas", "smol"] }
+automode = { path = "../automode" }
+dsp-core = { path = "../dsp-core" }
+eq = { path = "../eq" }
+hrtf = { path = "../hrtf" }
 layout-detect = { path = "../layout-detect" }
+presets = { path = "../presets" }
+renderers = { path = "../renderers" }
+runtime = { path = "../runtime" }
+rfd = "0.18"
+auto-launch = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+platform-linux = { path = "../platform-linux" }
+ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 
 [dev-dependencies]
 iced_test = "0.14"
+automode = { path = "../automode" }
 
 [lints]
 workspace = true

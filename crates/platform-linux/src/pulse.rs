@@ -11,7 +11,7 @@ use runtime::{Backend, BackendError};
 
 use crate::{CHANNEL_MAP, SINK_DESCRIPTION, pa_position};
 
-const APP_NAME: &str = "Open Surround";
+use crate::APP_NAME;
 
 pub struct PulseBackend {
     rate: u32,
@@ -99,11 +99,15 @@ impl PulseBackend {
             minreq: self.block as u32 * frame_out,
             fragsize: u32::MAX,
         };
+        // Always name a real device explicitly: never the default (which may be
+        // Open Surround itself — a feedback loop), and never follow default changes.
+        let target = crate::pactl::resolve_output(self.output_device.as_deref())
+            .map_err(|e| BackendError::Disconnected(e.to_string()))?;
         let playback = Simple::new(
             None,
             APP_NAME,
             Direction::Playback,
-            self.output_device.as_deref(),
+            Some(&target),
             &format!("{SINK_DESCRIPTION} output"),
             &out_spec,
             Some(&out_map),

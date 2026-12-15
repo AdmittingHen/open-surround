@@ -15,7 +15,7 @@ use libpulse_binding::sample::{Format, Spec};
 use libpulse_binding::stream::Direction;
 use libpulse_simple_binding::Simple;
 use platform_linux::{
-    CHANNEL_MAP, PulseBackend, SINK_NAME, VirtualSink, list_outputs, playing_apps,
+    CHANNEL_MAP, PulseBackend, SINK_NAME, VirtualSink, list_outputs, playing_apps, resolve_output,
 };
 use renderers::{Engine, EngineConfig, GlobalParams};
 use runtime::{Host, HostConfig};
@@ -192,7 +192,8 @@ fn live_round_trip_through_pulse() {
     assert!(
         apps.iter()
             .any(|a| a.display_name.contains("os-live-test") || a.id.contains("live_pulse")),
-        "test app listed: {apps:?}"
+        "test app listed on sink {}: {apps:?}",
+        sink.index
     );
     let rec = record(1.0);
     let energy: f32 = rec.iter().map(|s| s * s).sum();
@@ -223,4 +224,20 @@ fn live_round_trip_through_pulse() {
         snap.latency_ms, snap.xruns, snap.drift_adjustments
     );
     drop(ctl);
+
+    // 3) Open Surround as the system default must never become our own
+    //    output (feedback loop).
+    let ok = Command::new("pactl")
+        .args(["set-default-sink", SINK_NAME])
+        .status()
+        .expect("pactl");
+    assert!(ok.success());
+    let picked = resolve_output(None).expect("resolve");
+    assert_ne!(
+        picked, SINK_NAME,
+        "default output resolves to a real device"
+    );
+    let picked = resolve_output(Some(SINK_NAME)).expect("resolve");
+    assert_ne!(picked, SINK_NAME);
+    assert_eq!(resolve_output(Some(TEST_OUT)).expect("resolve"), TEST_OUT);
 }

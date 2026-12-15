@@ -1,0 +1,1268 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! All screens (plan section 11). Pure functions of [`App`] state.
+
+use automode::{Category, Fallback};
+use eq::{BandType, DynamicDirection, PresetKind};
+use iced::widget::canvas::{self, Frame, Path, Stroke};
+use iced::widget::{
+    Column, button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable,
+    slider, space, text, text_input, toggler,
+};
+use iced::{
+    Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse,
+};
+use layout_detect::{Channel, Layout};
+use presets::HrtfSetting;
+use renderers::{LatencyMode, LayoutParams, OutputMode};
+
+use crate::fields::{self, GlobalField, Spec};
+use crate::platform::SPEAKER_LAYOUTS;
+use crate::{APP_NAME, App, DynField, FilePurpose, Message, NoticeKind, Screen};
+
+const SIDEBAR_WIDTH: f32 = 190.0;
+const LABEL_WIDTH: f32 = 190.0;
+const VALUE_WIDTH: f32 = 80.0;
+
+// ---------------------------------------------------------------- choices
+
+macro_rules! choice {
+    ($name:ident, $inner:ty, |$v:ident| $label:expr) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct $name(pub $inner);
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let $v = &self.0;
+                write!(f, "{}", $label)
+            }
+        }
+    };
+}
+
+choice!(ModeChoice, OutputMode, |m| match m {
+    OutputMode::Headphones => "Headphones (binaural)",
+    OutputMode::StereoSpeakers => "Stereo speakers",
+    OutputMode::SurroundSpeakers => "Real surround speakers",
+});
+choice!(LatencyChoice, LatencyMode, |l| match l {
+    LatencyMode::LowLatency => "Low latency (≈ 10 ms)",
+    LatencyMode::Quality => "Quality (≈ 25 ms)",
+});
+choice!(HrtfChoice, HrtfSetting, |h| match h {
+    HrtfSetting::Small => "Built-in: small head".to_owned(),
+    HrtfSetting::Medium => "Built-in: medium head".to_owned(),
+    HrtfSetting::Large => "Built-in: large head".to_owned(),
+    HrtfSetting::Sofa(p) => format!(
+        "SOFA: {}",
+        p.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    ),
+});
+choice!(LayoutChoice, Layout, |l| l.name());
+choice!(BandTypeChoice, BandType, |b| b.label());
+choice!(DirectionChoice, DynamicDirection, |d| match d {
+    DynamicDirection::BoostBelow => "Boost when quiet",
+    DynamicDirection::CutAbove => "Cut when loud",
+});
+choice!(FallbackChoice, Fallback, |f| match f {
+    Fallback::Music => "Music preset",
+    Fallback::Game => "Game preset",
+    Fallback::Movie => "Movie preset",
+    Fallback::Off => "Dynamic EQ off",
+});
+choice!(PresetChoice, Option<PresetKind>, |p| p
+    .map_or("Off", |k| k.label()));
+choice!(SlotChoice, (Option<usize>, String), |s| s.1.clone());
+
+// ---------------------------------------------------------------- shell
+
+pub fn view(app: &App) -> Element<'_, Message> {
+    let nav = Screen::ALL.iter().fold(
+        column![text(APP_NAME).size(22), space().height(12)].spacing(4),
+        |col, &screen| {
+            let style = if screen == app.screen {
+                button::primary
+            } else {
+                button::text
+            };
+            col.push(
+                button(text(screen.label()))
+                    .width(Length::Fill)
+                    .style(style)
+                    .on_press(Message::Navigate(screen)),
+            )
+        },
+    );
+    let power = toggler(app.settings.enabled)
+        .label(if app.settings.enabled {
+            "Processing on"
+        } else {
+            "Bypassed"
+        })
+        .on_toggle(Message::SetEnabled);
+    let sidebar = container(
+        column![nav, space().height(Length::Fill), power]
+            .width(SIDEBAR_WIDTH)
+            .height(Length::Fill),
+    )
+    .padding(16)
+    .height(Length::Fill);
+
+    let mut main = column![].spacing(14).padding(24).width(Length::Fill);
+    for b in banners(app) {
+        main = main.push(b);
+    }
+    main = main.push(match app.screen {
+        Screen::Home => home(app),
+        Screen::Surround => surround(app),
+        Screen::Eq => eq_screen(app),
+        Screen::Dynamic => dynamic(app),
+        Screen::AutoMode => auto_mode(app),
+        Screen::Device => device(app),
+        Screen::Settings => settings(app),
+    });
+
+    row![
+        sidebar,
+        rule::vertical(1),
+        scrollable(main).height(Length::Fill)
+    ]
+    .height(Length::Fill)
+    .into()
+}
+
+fn banners(app: &App) -> Vec<Element<'_, Message>> {
+    let mut out = Vec::new();
+    if let Some(p) = &app.import_preview {
+        out.push(banner(
+            Color::from_rgb8(0x1f, 0x4e, 0x8c),
+            row![
+                column![text("Import preset?").size(16), text(p.summary()).size(13)]
+                    .spacing(4)
+                    .width(Length::Fill),
+                button(text("Import"))
+                    .style(button::secondary)
+                    .on_press(Message::ImportConfirm),
+                button(text("Cancel"))
+                    .style(button::text)
+                    .on_press(Message::ImportCancel),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into(),
+        ));
+    }
+    if app.status.mono {
+        out.push(banner(
+            Color::from_rgb8(0x8b, 0x1e, 0x1e),
+            column![
+                text("Mono audio isn't supported.").size(16),
+                text("Play stereo or multichannel content. Audio is passing through unprocessed.")
+                    .size(13),
+            ]
+            .spacing(4)
+            .into(),
+        ));
+    } else if app.status.nonstandard && !app.nonstandard_dismissed {
+        let layout = app.status.layout.map_or("—", Layout::name);
+        out.push(banner(
+            Color::from_rgb8(0x7a, 0x5a, 0x10),
+            row![
+                column![
+                    text("Unsupported channel layout detected").size(16),
+                    text(format!("Playing as {layout}. Quality may be reduced.")).size(13),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text("Stop until format changes"))
+                    .style(button::secondary)
+                    .on_press(Message::StopUntilFormatChanges),
+                button(text("Dismiss"))
+                    .style(button::text)
+                    .on_press(Message::DismissNonstandard),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into(),
+        ));
+    }
+    if app.restart_pending {
+        let busy = app.restarting;
+        out.push(banner(
+            Color::from_rgb8(0x1f, 0x4e, 0x8c),
+            row![
+                column![
+                    text("Restart the sound server to stop system upmixing").size(16),
+                    text("Audio will cut out for a second. You can also do this later or log out and back in.")
+                        .size(13),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text(if busy { "Restarting…" } else { "Restart now" }))
+                    .style(button::secondary)
+                    .on_press_maybe((!busy).then_some(Message::RestartSoundServer)),
+                button(text("Later"))
+                    .style(button::text)
+                    .on_press(Message::DismissRestart),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into(),
+        ));
+    }
+    if app.status.stopped {
+        out.push(banner(
+            Color::from_rgb8(0x45, 0x45, 0x50),
+            text("Stopped until the audio format changes.")
+                .size(14)
+                .into(),
+        ));
+    }
+    if let Some(n) = &app.notice {
+        let color = match n.kind {
+            NoticeKind::Info => Color::from_rgb8(0x2a, 0x4a, 0x3a),
+            NoticeKind::Error => Color::from_rgb8(0x7a, 0x22, 0x22),
+        };
+        out.push(banner(
+            color,
+            row![
+                text(n.text.as_str()).size(14).width(Length::Fill),
+                button(text("Dismiss"))
+                    .style(button::text)
+                    .on_press(Message::DismissNotice),
+            ]
+            .align_y(Alignment::Center)
+            .into(),
+        ));
+    }
+    out
+}
+
+fn banner<'a>(color: Color, content: Element<'a, Message>) -> Element<'a, Message> {
+    container(content)
+        .padding(14)
+        .width(Length::Fill)
+        .style(move |_t: &Theme| container::Style {
+            background: Some(Background::Color(color)),
+            text_color: Some(Color::WHITE),
+            border: Border {
+                radius: 8.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+fn title(t: &str) -> Element<'_, Message> {
+    text(t).size(28).into()
+}
+
+fn section<'a>(heading: &'a str, body: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    container(column![text(heading).size(17), body.into()].spacing(10))
+        .padding(16)
+        .width(Length::Fill)
+        .style(container::rounded_box)
+        .into()
+}
+
+fn card<'a>(heading: &'a str, value: String, detail: String) -> Element<'a, Message> {
+    container(
+        column![
+            text(heading).size(13),
+            text(value).size(20),
+            text(detail).size(12)
+        ]
+        .spacing(6),
+    )
+    .padding(16)
+    .width(Length::Fill)
+    .height(112)
+    .style(container::rounded_box)
+    .into()
+}
+
+fn slider_row<'a>(
+    spec: Spec,
+    value: f32,
+    on_change: impl Fn(f32) -> Message + 'a,
+) -> Element<'a, Message> {
+    row![
+        text(spec.label).width(LABEL_WIDTH),
+        slider(
+            spec.min..=spec.max,
+            value.clamp(spec.min, spec.max),
+            on_change
+        )
+        .step(spec.step)
+        .width(Length::Fill),
+        text(spec.format(value)).width(VALUE_WIDTH),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn db(level: f32) -> f32 {
+    20.0 * level.max(1e-6).log10()
+}
+
+/// Meter bar position: −60 dBFS … 0 dBFS → 0 … 1.
+fn meter(level: f32) -> f32 {
+    ((db(level) + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------- home
+
+fn home(app: &App) -> Element<'_, Message> {
+    let s = &app.status;
+    let (device, device_detail) = if s.running {
+        (
+            "Running".to_owned(),
+            app.outputs
+                .iter()
+                .find(|o| o.id == app.settings.output_device)
+                .map_or_else(|| "System default output".to_owned(), |o| o.label.clone()),
+        )
+    } else if let Some(e) = &s.error {
+        ("Error".to_owned(), e.clone())
+    } else {
+        ("Not running".to_owned(), String::new())
+    };
+    let layout = s
+        .layout
+        .map_or_else(|| "No audio".to_owned(), |l| l.name().to_owned());
+    let layout_detail = if s.mono {
+        "Mono — passed through".to_owned()
+    } else if s.nonstandard {
+        "Unusual channel pattern".to_owned()
+    } else {
+        String::new()
+    };
+    let (output, output_detail) = match app.settings.global.output_mode {
+        OutputMode::Headphones => ("Headphones", "Binaural"),
+        OutputMode::StereoSpeakers => ("Stereo speakers", "Crosstalk cancellation"),
+        OutputMode::SurroundSpeakers => ("Surround speakers", app.settings.speaker_layout.as_str()),
+    };
+    let preset = app.active_preset.map_or("Off", |k| k.label()).to_owned();
+    let auto_detail = match (&app.decision, app.settings.auto.enabled) {
+        (Some(d), true) => d.app.clone().unwrap_or_default(),
+        (None, true) => "Waiting for an app".to_owned(),
+        (_, false) => "Manual".to_owned(),
+    };
+
+    let mut inputs = column![text("Input channels").size(15)].spacing(4);
+    for ch in Channel::ALL {
+        let active = s.active.contains(ch);
+        inputs = inputs.push(
+            row![
+                text(ch.short_name()).width(40).size(13),
+                progress_bar(0.0..=1.0, meter(s.in_peak[ch as usize])).girth(8),
+                text(if active { "●" } else { "" }).width(16).size(12),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+    let mut outputs = column![text("Output").size(15)].spacing(4);
+    for (i, level) in s.out_peak.iter().enumerate() {
+        outputs = outputs.push(
+            row![
+                text(format!("{}", i + 1)).width(40).size(13),
+                progress_bar(0.0..=1.0, meter(*level)).girth(8)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+    }
+    let stats = text(format!(
+        "{} · {} Hz · latency {:.1} ms · limiter {:.1} dB · dropouts {}",
+        s.backend, s.sample_rate, s.latency_ms, s.limiter_db, s.xruns
+    ))
+    .size(13);
+
+    column![
+        title("Home"),
+        row![
+            card("Audio", device, device_detail),
+            card("Detected layout", layout, layout_detail),
+            card("Output", output.to_owned(), output_detail.to_owned()),
+            card("Dynamic preset", preset, auto_detail),
+        ]
+        .spacing(14),
+        row![
+            container(inputs)
+                .padding(16)
+                .width(Length::FillPortion(3))
+                .style(container::rounded_box),
+            container(outputs)
+                .padding(16)
+                .width(Length::FillPortion(2))
+                .style(container::rounded_box),
+        ]
+        .spacing(14),
+        stats,
+    ]
+    .spacing(18)
+    .into()
+}
+
+// ---------------------------------------------------------------- surround
+
+fn surround(app: &App) -> Element<'_, Message> {
+    let g = &app.settings.global;
+    let mut globals = column![].spacing(10);
+    for f in GlobalField::for_mode(g.output_mode) {
+        let f = *f;
+        globals = globals.push(slider_row(f.spec(), f.get(g), move |v| {
+            Message::Global(f, v)
+        }));
+    }
+
+    let layout = app.surround_layout();
+    let params = app.settings.layout_params(layout);
+    let layouts: Vec<LayoutChoice> = Layout::ALL.iter().map(|l| LayoutChoice(*l)).collect();
+    let header = row![
+        text("Layout").width(LABEL_WIDTH),
+        pick_list(layouts, Some(LayoutChoice(layout)), |c| {
+            Message::SurroundTab(c.0)
+        }),
+        checkbox(app.follow_detected)
+            .label("Follow detected layout")
+            .on_toggle(Message::FollowDetected),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let mut per_layout = column![header].spacing(10);
+    for f in LayoutParams::fields_for(layout) {
+        let f = *f;
+        per_layout = per_layout.push(slider_row(
+            fields::layout_spec(f),
+            fields::layout_get(&params, f),
+            move |v| Message::LayoutValue(f, v),
+        ));
+    }
+    per_layout = per_layout.push(
+        row![
+            button(text("Reset this layout"))
+                .style(button::secondary)
+                .on_press(Message::ResetLayout),
+            button(text("Export sliders…"))
+                .style(button::secondary)
+                .on_press(Message::PickFile(FilePurpose::ExportSurround)),
+        ]
+        .spacing(10),
+    );
+
+    column![
+        title("Surround"),
+        section("Global", globals),
+        section("Layout sliders", per_layout),
+    ]
+    .spacing(18)
+    .into()
+}
+
+// ---------------------------------------------------------------- EQ
+
+struct EqGraph<'a> {
+    eq: &'a eq::ParametricEq,
+}
+
+impl canvas::Program<Message> for EqGraph<'_> {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        const RANGE_DB: f32 = 18.0;
+        let mut frame = Frame::new(renderer, bounds.size());
+        let palette = theme.extended_palette();
+        let (w, h) = (bounds.width, bounds.height);
+        let x_of = |f: f32| (f / 20.0).log10() / 3.0 * w;
+        let y_of = |db: f32| h / 2.0 - db.clamp(-RANGE_DB, RANGE_DB) / RANGE_DB * (h / 2.0 - 4.0);
+        let grid = Stroke::default()
+            .with_color(palette.background.strong.color)
+            .with_width(1.0);
+        for f in [100.0, 1000.0, 10_000.0] {
+            frame.stroke(
+                &Path::line(Point::new(x_of(f), 0.0), Point::new(x_of(f), h)),
+                grid,
+            );
+        }
+        for d in [-12.0, 0.0, 12.0] {
+            frame.stroke(
+                &Path::line(Point::new(0.0, y_of(d)), Point::new(w, y_of(d))),
+                grid,
+            );
+        }
+        let curve = Path::new(|b| {
+            for i in 0..=240 {
+                let f = 20.0 * 1000f32.powf(i as f32 / 240.0);
+                let p = Point::new(x_of(f), y_of(self.eq.response_db(f, 48_000.0)));
+                if i == 0 {
+                    b.move_to(p);
+                } else {
+                    b.line_to(p);
+                }
+            }
+        });
+        frame.stroke(
+            &curve,
+            Stroke::default()
+                .with_color(palette.primary.strong.color)
+                .with_width(2.0),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+fn eq_screen(app: &App) -> Element<'_, Message> {
+    let s = &app.settings;
+    let mut slots = column![].spacing(4);
+    for (i, slot) in s.eq_slots.iter().enumerate() {
+        let active = s.active_eq_slot == Some(i);
+        let label = if active {
+            format!("● {}", slot.name)
+        } else {
+            slot.name.clone()
+        };
+        slots = slots.push(
+            button(text(label))
+                .width(Length::Fill)
+                .style(if i == app.eq_selected {
+                    button::primary
+                } else {
+                    button::text
+                })
+                .on_press(Message::EqSelect(i)),
+        );
+    }
+    let slot_actions = column![
+        row![
+            button(text("New"))
+                .style(button::secondary)
+                .on_press(Message::EqNew),
+            button(text("Duplicate"))
+                .style(button::secondary)
+                .on_press(Message::EqDuplicate),
+        ]
+        .spacing(6),
+        row![
+            button(text("Delete"))
+                .style(button::danger)
+                .on_press(Message::EqDelete),
+            button(text("Import…"))
+                .style(button::secondary)
+                .on_press(Message::PickFile(FilePurpose::ImportPreset)),
+        ]
+        .spacing(6),
+    ]
+    .spacing(6);
+    let left = container(column![text("EQ slots").size(17), slots, slot_actions].spacing(10))
+        .padding(16)
+        .width(240)
+        .style(container::rounded_box);
+
+    let right: Element<'_, Message> = match s.eq_slots.get(app.eq_selected) {
+        None => section("No EQ slot", text("Create a slot to start.")),
+        Some(slot) => {
+            let mut options = vec![SlotChoice((None, "Off".into()))];
+            options.extend(
+                s.eq_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| SlotChoice((Some(i), x.name.clone()))),
+            );
+            let current = options.iter().find(|o| o.0.0 == s.active_eq_slot).cloned();
+            let header = column![
+                row![
+                    text("Name").width(80),
+                    text_input("Slot name", &app.rename_buffer)
+                        .on_input(Message::EqRenameInput)
+                        .on_submit(Message::EqRename),
+                    button(text("Rename"))
+                        .style(button::secondary)
+                        .on_press(Message::EqRename),
+                    button(text("Export…"))
+                        .style(button::secondary)
+                        .on_press(Message::PickFile(FilePurpose::ExportEqSlot)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                row![
+                    text("Active EQ").width(80),
+                    pick_list(options, current, |c: SlotChoice| Message::EqActive(c.0.0)),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10);
+            let preamp = Spec {
+                label: "Preamp",
+                min: -30.0,
+                max: 12.0,
+                step: 0.1,
+                unit: "dB",
+                scale: 1.0,
+                help: "",
+            };
+            let graph = canvas::Canvas::new(EqGraph { eq: &slot.eq })
+                .width(Length::Fill)
+                .height(170);
+            let mut bands = column![].spacing(8);
+            for (i, b) in slot.eq.bands.iter().enumerate() {
+                let types: Vec<BandTypeChoice> =
+                    BandType::ALL.iter().map(|t| BandTypeChoice(*t)).collect();
+                bands = bands.push(
+                    container(
+                        column![
+                            row![
+                                checkbox(b.enabled).on_toggle(move |e| Message::BandEnabled(i, e)),
+                                pick_list(types, Some(BandTypeChoice(b.kind)), move |t| {
+                                    Message::BandType(i, t.0)
+                                }),
+                                text(format!("{:.0} Hz", b.freq_hz)).width(90),
+                                slider(0.0..=1000.0, fields::freq_to_pos(b.freq_hz), move |p| {
+                                    Message::BandFreqPos(i, p)
+                                })
+                                .width(Length::Fill),
+                                button(text("Remove"))
+                                    .style(button::text)
+                                    .on_press(Message::BandRemove(i)),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                            row![
+                                text("Gain").width(40),
+                                slider(-24.0..=24.0, b.gain_db, move |g| Message::BandGain(i, g))
+                                    .step(0.1_f32),
+                                text(format!("{:+.1} dB", b.gain_db)).width(70),
+                                text("Q").width(20),
+                                slider(0.1..=10.0, b.q.clamp(0.1, 10.0), move |q| Message::BandQ(
+                                    i, q
+                                ))
+                                .step(0.01_f32),
+                                text(format!("{:.2}", b.q)).width(50),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        ]
+                        .spacing(6),
+                    )
+                    .padding(10)
+                    .style(container::bordered_box),
+                );
+            }
+            column![
+                section("Slot", header),
+                section(
+                    "Response",
+                    column![
+                        graph,
+                        row![
+                            slider_row(preamp, slot.eq.preamp_db, Message::EqPreamp),
+                            button(text("Auto preamp"))
+                                .style(button::secondary)
+                                .on_press(Message::EqAutoPreamp),
+                        ]
+                        .spacing(10)
+                        .align_y(Alignment::Center),
+                    ]
+                    .spacing(10),
+                ),
+                section(
+                    "Bands",
+                    column![
+                        bands,
+                        button(text("Add band"))
+                            .style(button::secondary)
+                            .on_press(Message::BandAdd)
+                    ]
+                    .spacing(10),
+                ),
+                headphone_section(app),
+            ]
+            .spacing(14)
+            .width(Length::Fill)
+            .into()
+        }
+    };
+
+    column![title("EQ"), row![left, right].spacing(14)]
+        .spacing(18)
+        .into()
+}
+
+fn headphone_section(app: &App) -> Element<'_, Message> {
+    let body: Element<'_, Message> = match &app.settings.headphone_correction {
+        Some(h) => row![
+            text(format!(
+                "{} — {} bands, preamp {:.1} dB",
+                h.name,
+                h.eq.bands.len(),
+                h.eq.preamp_db
+            ))
+            .width(Length::Fill),
+            button(text("Replace…"))
+                .style(button::secondary)
+                .on_press(Message::PickFile(FilePurpose::HeadphoneEq)),
+            button(text("Remove"))
+                .style(button::danger)
+                .on_press(Message::HeadphoneClear),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into(),
+        None => row![
+            text(
+                "Load an AutoEq ParametricEQ.txt for your headphones (applied in headphone mode)."
+            )
+            .width(Length::Fill),
+            button(text("Load…"))
+                .style(button::secondary)
+                .on_press(Message::PickFile(FilePurpose::HeadphoneEq)),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .into(),
+    };
+    section("Headphone correction", body)
+}
+
+// ---------------------------------------------------------------- dynamic
+
+fn dynamic(app: &App) -> Element<'_, Message> {
+    let tabs = PresetKind::ALL.iter().fold(row![].spacing(6), |r, k| {
+        let label = if app.active_preset == Some(*k) {
+            format!("{} ● in use", k.label())
+        } else {
+            k.label().to_owned()
+        };
+        r.push(
+            button(text(label))
+                .style(if *k == app.dyn_tab {
+                    button::primary
+                } else {
+                    button::secondary
+                })
+                .on_press(Message::DynTab(*k)),
+        )
+    });
+    let preset = app.settings.dynamic_preset(app.dyn_tab);
+    let in_use = app.active_preset == Some(app.dyn_tab);
+    let intensity = Spec {
+        label: "Intensity",
+        min: 0.0,
+        max: 1.0,
+        step: 0.01,
+        unit: "%",
+        scale: 100.0,
+        help: "",
+    };
+    let mut bands = column![].spacing(8);
+    for (i, b) in preset.bands.iter().enumerate() {
+        let live = if in_use {
+            app.status
+                .dyn_gain_db
+                .get(i)
+                .map_or(String::new(), |g| format!("now {g:+.1} dB"))
+        } else {
+            String::new()
+        };
+        let dirs = vec![
+            DirectionChoice(DynamicDirection::BoostBelow),
+            DirectionChoice(DynamicDirection::CutAbove),
+        ];
+        let small = |label: &'static str,
+                     range: std::ops::RangeInclusive<f32>,
+                     v: f32,
+                     step: f32,
+                     f: DynField,
+                     fmt: String| {
+            row![
+                text(label).width(70).size(13),
+                slider(
+                    range.clone(),
+                    v.clamp(*range.start(), *range.end()),
+                    move |x| Message::DynValue(i, f, x)
+                )
+                .step(step),
+                text(fmt).width(70).size(13),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+        };
+        bands = bands.push(
+            container(
+                column![
+                    row![
+                        checkbox(b.enabled).on_toggle(move |e| Message::DynEnabled(i, e)),
+                        pick_list(dirs, Some(DirectionChoice(b.direction)), move |d| {
+                            Message::DynDirection(i, d.0)
+                        }),
+                        text(live).width(Length::Fill),
+                        button(text("Remove"))
+                            .style(button::text)
+                            .on_press(Message::DynRemove(i)),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                    row![
+                        small(
+                            "Freq",
+                            0.0..=1000.0,
+                            fields::freq_to_pos(b.freq_hz),
+                            1.0,
+                            DynField::Freq,
+                            format!("{:.0} Hz", b.freq_hz)
+                        ),
+                        small(
+                            "Q",
+                            0.1..=10.0,
+                            b.q,
+                            0.01,
+                            DynField::Q,
+                            format!("{:.2}", b.q)
+                        ),
+                    ]
+                    .spacing(16),
+                    row![
+                        small(
+                            "Threshold",
+                            -80.0..=0.0,
+                            b.threshold_db,
+                            0.5,
+                            DynField::Threshold,
+                            format!("{:.1} dB", b.threshold_db)
+                        ),
+                        small(
+                            "Ratio",
+                            1.0..=20.0,
+                            b.ratio,
+                            0.1,
+                            DynField::Ratio,
+                            format!("{:.1}:1", b.ratio)
+                        ),
+                    ]
+                    .spacing(16),
+                    row![
+                        small(
+                            "Attack",
+                            0.1..=500.0,
+                            b.attack_ms,
+                            0.1,
+                            DynField::Attack,
+                            format!("{:.1} ms", b.attack_ms)
+                        ),
+                        small(
+                            "Release",
+                            1.0..=5000.0,
+                            b.release_ms,
+                            1.0,
+                            DynField::Release,
+                            format!("{:.0} ms", b.release_ms)
+                        ),
+                        small(
+                            "Max",
+                            0.0..=18.0,
+                            b.max_db,
+                            0.1,
+                            DynField::Max,
+                            format!("{:.1} dB", b.max_db)
+                        ),
+                    ]
+                    .spacing(16),
+                ]
+                .spacing(6),
+            )
+            .padding(10)
+            .style(container::bordered_box),
+        );
+    }
+    let manual: Element<'_, Message> = if app.settings.auto.enabled {
+        text("Auto mode chooses the preset from the app that is playing (see Auto mode).")
+            .size(13)
+            .into()
+    } else {
+        let options: Vec<PresetChoice> = std::iter::once(PresetChoice(None))
+            .chain(PresetKind::ALL.iter().map(|k| PresetChoice(Some(*k))))
+            .collect();
+        row![
+            text("Preset in use").width(LABEL_WIDTH),
+            pick_list(
+                options,
+                Some(PresetChoice(app.settings.manual_preset)),
+                |p| Message::ManualPreset(p.0)
+            ),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+    };
+    column![
+        title("Dynamic presets"),
+        section("Preset", column![tabs, manual].spacing(10)),
+        section(
+            "Settings",
+            column![
+                slider_row(intensity, preset.intensity, Message::DynIntensity),
+                bands,
+                row![
+                    button(text("Add band"))
+                        .style(button::secondary)
+                        .on_press(Message::DynAdd),
+                    button(text("Reset to default"))
+                        .style(button::secondary)
+                        .on_press(Message::DynReset),
+                    button(text("Export…"))
+                        .style(button::secondary)
+                        .on_press(Message::PickFile(FilePurpose::ExportDynamic)),
+                ]
+                .spacing(10),
+            ]
+            .spacing(10),
+        ),
+    ]
+    .spacing(18)
+    .into()
+}
+
+// ---------------------------------------------------------------- auto mode
+
+fn category_buttons<'a>(app_id: String) -> Element<'a, Message> {
+    [
+        Category::Music,
+        Category::Game,
+        Category::Movie,
+        Category::Ignore,
+    ]
+    .into_iter()
+    .fold(row![].spacing(4), |r, c| {
+        r.push(
+            button(text(c.label()).size(12))
+                .style(button::secondary)
+                .on_press(Message::AddOverride(app_id.clone(), c)),
+        )
+    })
+    .into()
+}
+
+fn auto_mode(app: &App) -> Element<'_, Message> {
+    let a = &app.settings.auto;
+    let status = match (&app.decision, a.enabled) {
+        (_, false) => "Auto mode is off — the manual preset is used.".to_owned(),
+        (Some(d), true) => format!(
+            "Now: {} — chosen by {}",
+            d.preset.map_or("Dynamic EQ off", |k| k.label()),
+            d.app.clone().unwrap_or_default()
+        ),
+        (None, true) => "Waiting for an app to play.".to_owned(),
+    };
+    let mut priority = column![].spacing(6);
+    for (i, k) in a.priority.iter().enumerate() {
+        let mut r = row![text(format!("{}. {}", i + 1, k.label())).width(160)].spacing(8);
+        if i > 0 {
+            r = r.push(
+                button(text("Move up"))
+                    .style(button::secondary)
+                    .on_press(Message::PriorityUp(i)),
+            );
+        }
+        priority = priority.push(r.align_y(Alignment::Center));
+    }
+    let fallbacks: Vec<FallbackChoice> = [
+        Fallback::Music,
+        Fallback::Game,
+        Fallback::Movie,
+        Fallback::Off,
+    ]
+    .into_iter()
+    .map(FallbackChoice)
+    .collect();
+
+    let mut playing = column![].spacing(6);
+    if app.playing.is_empty() {
+        playing = playing.push(text("No apps are playing to Open Surround.").size(13));
+    }
+    for p in &app.playing {
+        let (cat, _) = automode::classify(a, &app.known, automode::Os::current(), p);
+        let label = format!(
+            "{} ({}){} — {}",
+            p.display_name,
+            p.id,
+            if p.active { "" } else { " · paused" },
+            cat.map_or("unknown → fallback", Category::label)
+        );
+        playing = playing.push(
+            row![
+                text(label).width(Length::Fill).size(13),
+                category_buttons(p.id.clone())
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    let mut overrides = column![].spacing(6);
+    for (i, o) in a.overrides.iter().enumerate() {
+        overrides = overrides.push(
+            row![
+                text(format!("{} → {}", o.app, o.category.label())).width(Length::Fill),
+                button(text("Remove"))
+                    .style(button::text)
+                    .on_press(Message::RemoveOverride(i)),
+            ]
+            .align_y(Alignment::Center),
+        );
+    }
+    overrides = overrides.push(
+        row![
+            text_input(
+                "App (e.g. spotify.exe, com.spotify.client, spotify)",
+                &app.override_input
+            )
+            .on_input(Message::OverrideInput),
+            category_buttons(app.override_input.clone()),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    );
+
+    column![
+        title("Auto mode"),
+        section(
+            "Status",
+            column![
+                toggler(a.enabled)
+                    .label("Pick the preset from the app that is playing")
+                    .on_toggle(Message::AutoEnabled),
+                text(status).size(14),
+                text(format!(
+                    "{} apps in the built-in list.",
+                    app.known.apps.len()
+                ))
+                .size(12),
+            ]
+            .spacing(10),
+        ),
+        section("Priority when several apps play", priority),
+        section(
+            "Apps the list doesn't know",
+            row![
+                text("Use").width(LABEL_WIDTH),
+                pick_list(fallbacks, Some(FallbackChoice(a.fallback)), |f| {
+                    Message::Fallback(f.0)
+                }),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        ),
+        section("Playing now", playing),
+        section("Your overrides", overrides),
+    ]
+    .spacing(18)
+    .into()
+}
+
+// ---------------------------------------------------------------- device
+
+fn device(app: &App) -> Element<'_, Message> {
+    let s = &app.status;
+    let g = &app.settings.global;
+    let state = if s.running {
+        format!(
+            "{} · {} Hz · latency {:.1} ms · dropouts {} · drift corrections {}",
+            s.backend, s.sample_rate, s.latency_ms, s.xruns, s.drift_adjustments
+        )
+    } else {
+        s.error
+            .clone()
+            .unwrap_or_else(|| "Audio is not running.".into())
+    };
+    let current_out = app
+        .outputs
+        .iter()
+        .find(|o| o.id == app.settings.output_device)
+        .cloned();
+    let modes: Vec<ModeChoice> = [
+        OutputMode::Headphones,
+        OutputMode::StereoSpeakers,
+        OutputMode::SurroundSpeakers,
+    ]
+    .into_iter()
+    .map(ModeChoice)
+    .collect();
+    let latencies = vec![
+        LatencyChoice(LatencyMode::LowLatency),
+        LatencyChoice(LatencyMode::Quality),
+    ];
+    let mut hrtfs = vec![
+        HrtfChoice(HrtfSetting::Small),
+        HrtfChoice(HrtfSetting::Medium),
+        HrtfChoice(HrtfSetting::Large),
+    ];
+    if let HrtfSetting::Sofa(_) = &app.settings.hrtf {
+        hrtfs.push(HrtfChoice(app.settings.hrtf.clone()));
+    }
+    let labeled =
+        |label: &'static str, w: Element<'static, Message>| -> Element<'static, Message> {
+            row![text(label).width(LABEL_WIDTH), w]
+                .spacing(12)
+                .align_y(Alignment::Center)
+                .into()
+        };
+    let mut output = column![
+        row![
+            text("Output device").width(LABEL_WIDTH),
+            pick_list(app.outputs.clone(), current_out, Message::Output),
+            button(text("Refresh"))
+                .style(button::text)
+                .on_press(Message::RefreshOutputs),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+        labeled(
+            "Output mode",
+            pick_list(modes, Some(ModeChoice(g.output_mode)), |m| {
+                Message::OutputMode(m.0)
+            })
+            .into()
+        ),
+    ]
+    .spacing(10);
+    if g.output_mode == OutputMode::SurroundSpeakers {
+        let layouts: Vec<String> = SPEAKER_LAYOUTS.iter().map(|s| (*s).to_owned()).collect();
+        output = output.push(labeled(
+            "Speaker layout",
+            pick_list(
+                layouts,
+                Some(app.settings.speaker_layout.clone()),
+                Message::SpeakerLayout,
+            )
+            .into(),
+        ));
+        output = output.push(
+            checkbox(g.virtualize_missing)
+                .label("Virtualize speakers you don't have")
+                .on_toggle(Message::VirtualizeMissing),
+        );
+    }
+    output = output.push(labeled(
+        "Latency",
+        pick_list(latencies, Some(LatencyChoice(app.settings.latency)), |l| {
+            Message::Latency(l.0)
+        })
+        .into(),
+    ));
+    output = output.push(
+        row![
+            text("HRTF").width(LABEL_WIDTH),
+            pick_list(hrtfs, Some(HrtfChoice(app.settings.hrtf.clone())), |h| {
+                Message::Hrtf(h.0)
+            }),
+            button(text("Load SOFA…"))
+                .style(button::secondary)
+                .on_press(Message::PickFile(FilePurpose::Sofa)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    );
+
+    // Capabilities: the Open Surround device always offers 12 channels on
+    // Linux; other platforms report their device's limits (M5/M6).
+    let max_channels = 12;
+    let mut caps = column![
+        text(format!(
+            "Virtual device: {max_channels} channels (7.1.4), 44.1–96 kHz, 16/24/32-bit"
+        ))
+        .size(13)
+    ]
+    .spacing(4);
+    let mut grid = row![].spacing(10);
+    for l in Layout::ALL {
+        let ok = l.channel_count() as usize <= max_channels;
+        grid = grid.push(text(format!("{} {}", if ok { "✓" } else { "✗" }, l.name())).size(13));
+    }
+    caps = caps.push(grid);
+
+    let mut col: Column<'_, Message> = column![
+        title("Device"),
+        section(
+            "Status",
+            column![
+                text(state).size(13),
+                button(text("Restart audio"))
+                    .style(button::secondary)
+                    .on_press(Message::RestartAudio)
+            ]
+            .spacing(10)
+        ),
+        section("Output", output),
+        section("Capabilities", caps),
+    ]
+    .spacing(18);
+    if crate::platform::upmix::supported() {
+        col = col.push(section(
+            "Linux sound server",
+            column![
+                toggler(app.settings.prevent_system_upmix)
+                    .label("Prevent system upmix (keeps stereo apps stereo so layouts are detected correctly)")
+                    .on_toggle(Message::PreventUpmix),
+                text(if app.upmix_prevented {
+                    "Upmix prevention is installed."
+                } else {
+                    "Upmix prevention is not installed."
+                })
+                .size(13),
+                button(text("Make Open Surround the default output"))
+                    .style(button::secondary)
+                    .on_press(Message::MakeDefaultOutput),
+            ]
+            .spacing(10),
+        ));
+    }
+    col.into()
+}
+
+// ---------------------------------------------------------------- settings
+
+fn settings(app: &App) -> Element<'_, Message> {
+    column![
+        title("Settings"),
+        section(
+            "Startup",
+            toggler(app.settings.start_at_login).label("Start Open Surround at login").on_toggle(Message::StartAtLogin),
+        ),
+        section(
+            "Presets",
+            row![
+                button(text("Import preset…"))
+                    .style(button::secondary)
+                    .on_press(Message::PickFile(FilePurpose::ImportPreset)),
+                button(text("Export all settings…"))
+                    .style(button::secondary)
+                    .on_press(Message::PickFile(FilePurpose::ExportBundle)),
+                button(text("Reset everything")).style(button::danger).on_press(Message::ResetAll),
+            ]
+            .spacing(10),
+        ),
+        section(
+            "About",
+            column![
+                text(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))),
+                text("Free software under the GNU Affero General Public License v3.0. It comes with absolutely no warranty.").size(13),
+                text("Open Surround is not Dolby Atmos and does not decode Dolby or DTS bitstreams.").size(13),
+                text("Third-party components and their licenses are listed in THIRD_PARTY_NOTICES.md.").size(13),
+            ]
+            .spacing(6),
+        ),
+        button(text("Quit Open Surround")).style(button::danger).on_press(Message::Quit),
+    ]
+    .spacing(18)
+    .into()
+}

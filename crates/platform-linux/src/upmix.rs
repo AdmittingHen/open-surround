@@ -122,17 +122,21 @@ pub fn restart_sound_server() -> Result<(), String> {
     if pw.is_ok_and(|s| s.success()) {
         return Ok(());
     }
-    Command::new("pulseaudio")
+    // Plain PulseAudio: stop it, then start it again explicitly
+    // (autospawn may be disabled, and there may be no systemd user session).
+    let killed = Command::new("pulseaudio")
         .arg("-k")
         .status()
-        .map_err(|e| format!("could not restart the sound server: {e}"))
-        .and_then(|s| {
-            if s.success() {
-                Ok(())
-            } else {
-                Err("could not restart the sound server".into())
-            }
-        })
+        .map_err(|e| format!("could not restart the sound server: {e}"))?;
+    if !killed.success() {
+        return Err("could not restart the sound server".into());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    match Command::new("pulseaudio").arg("--start").status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(_) => Err("the sound server stopped but did not start again".into()),
+        Err(e) => Err(format!("could not start the sound server: {e}")),
+    }
 }
 
 #[cfg(test)]

@@ -118,6 +118,32 @@ pub fn list_outputs() -> Result<Vec<OutputDevice>, PactlError> {
         .collect())
 }
 
+/// Pick the real device to play processed audio on. `requested` is the
+/// user's choice (`None` = follow the system default). Never returns
+/// Open Surround's own sink.
+pub fn resolve_output(requested: Option<&str>) -> Result<String, PactlError> {
+    let outputs = list_outputs()?;
+    let pick = |name: &str| {
+        outputs
+            .iter()
+            .find(|o| o.name == name)
+            .map(|o| o.name.clone())
+    };
+    if let Some(n) = requested
+        .filter(|r| !r.is_empty() && *r != SINK_NAME)
+        .and_then(pick)
+    {
+        return Ok(n);
+    }
+    let default = server_info()?.default_sink;
+    if let Some(n) = pick(&default) {
+        return Ok(n);
+    }
+    outputs.first().map(|o| o.name.clone()).ok_or_else(|| {
+        PactlError("no speakers or headphones found to send processed audio to".into())
+    })
+}
+
 /// The 12-channel "Open Surround" device.
 #[derive(Debug)]
 pub struct VirtualSink {
@@ -217,7 +243,11 @@ pub fn playing_apps(sink_index: u32) -> Result<Vec<PlayingApp>, PactlError> {
             .or_else(|| get("application.id"))
             .or_else(|| get("application.name"))
             .unwrap_or_default();
-        if binary.is_empty() {
+        // Our own capture/playback streams are not "apps playing".
+        let own = get("application.process.id")
+            .is_some_and(|pid| pid == std::process::id().to_string())
+            && get("application.name").as_deref() == Some(crate::APP_NAME);
+        if binary.is_empty() || own {
             continue;
         }
         let path = get("application.process.id")

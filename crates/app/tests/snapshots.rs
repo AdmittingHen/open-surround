@@ -1,17 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Headless UI tests (plan section 19.2, `ui-snapshots.yml`).
+//! Headless UI tests (plan section 19.2, `ui-snapshots`).
 //!
-//! Renders every screen and banner state with the CPU renderer and writes PNGs
-//! to `target/ui-snapshots/`, which CI uploads as an artifact for review.
+//! Renders every screen and banner with realistic state and writes PNGs to
+//! `target/ui-snapshots/`, which CI publishes for review on every OS.
 
 use std::path::PathBuf;
 
-use iced::{Settings, Size, Theme};
+use automode::PlayingApp;
+use eq::{Band, BandType, ParametricEq};
+use iced::{Settings as IcedSettings, Size, Theme};
 use iced_test::Simulator;
-use layout_detect::Layout;
-use open_surround::{App, EngineStatus, Message, Screen};
+use layout_detect::{Channel, ChannelSet, Layout};
+use open_surround::{App, Message, Screen};
+use presets::{NamedEq, PresetData, PresetFile, Settings};
+use runtime::StatusSnapshot;
 
-const SIZE: Size = Size::new(1100.0, 700.0);
+const SIZE: Size = Size::new(1100.0, 720.0);
 
 fn out_dir() -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-snapshots");
@@ -23,12 +27,15 @@ fn out_dir() -> PathBuf {
 fn capture(app: &App, name: &str) {
     let dir = out_dir();
     for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
-        let file = entry.file_name();
-        if file.to_string_lossy().starts_with(&format!("{name}-")) {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&format!("{name}-"))
+        {
             let _ = std::fs::remove_file(entry.path());
         }
     }
-    let mut ui = Simulator::with_size(Settings::default(), SIZE, app.view());
+    let mut ui = Simulator::with_size(IcedSettings::default(), SIZE, app.view());
     let snapshot = ui.snapshot(&Theme::Dark).expect("render snapshot");
     assert!(
         snapshot
@@ -38,13 +45,79 @@ fn capture(app: &App, name: &str) {
     );
 }
 
+fn live_status() -> StatusSnapshot {
+    let mut in_peak = [0.0; 12];
+    for (i, p) in in_peak.iter_mut().enumerate() {
+        *p = 0.05 + 0.06 * i as f32;
+    }
+    StatusSnapshot {
+        running: true,
+        layout: Some(Layout::Atmos714),
+        active: ChannelSet::of(&Channel::ALL),
+        in_peak,
+        out_peak: vec![0.6, 0.55],
+        dyn_gain_db: vec![-2.5, 1.2, 0.0],
+        blocks: 12_000,
+        latency_ms: 9.4,
+        sample_rate: 48_000,
+        limiter_db: -0.4,
+        enabled: true,
+        backend: "PulseAudio protocol → Speakers".into(),
+        ..StatusSnapshot::default()
+    }
+}
+
+fn rich_app() -> App {
+    let mut s = Settings::default();
+    s.eq_slots.push(NamedEq {
+        name: "Warm V-shape".into(),
+        eq: ParametricEq {
+            preamp_db: -4.0,
+            bands: vec![
+                Band::new(BandType::LowShelf, 105.0, 4.0, 0.7),
+                Band::new(BandType::Peak, 3200.0, -2.5, 1.4),
+                Band::new(BandType::HighShelf, 10_000.0, 3.0, 0.7),
+            ],
+        },
+    });
+    s.active_eq_slot = Some(1);
+    s.headphone_correction = Some(NamedEq {
+        name: "Sennheiser HD 600".into(),
+        eq: ParametricEq {
+            preamp_db: -6.2,
+            bands: vec![Band::new(BandType::Peak, 2000.0, 2.0, 1.0); 10],
+        },
+    });
+    s.auto.overrides.push(automode::AppOverride {
+        app: "firefox".into(),
+        category: automode::Category::Movie,
+    });
+    let mut app = App::preview(s, live_status());
+    app.eq_selected = 1;
+    app.rename_buffer = "Warm V-shape".into();
+    let playing = vec![
+        PlayingApp {
+            id: "cs2".into(),
+            display_name: "Counter-Strike 2".into(),
+            path: None,
+            active: true,
+        },
+        PlayingApp {
+            id: "spotify".into(),
+            display_name: "Spotify".into(),
+            path: None,
+            active: false,
+        },
+    ];
+    let _ = app.update(Message::AppsPolled(playing));
+    app
+}
+
 #[test]
 fn every_screen_renders() {
     for screen in Screen::ALL {
-        let app = App {
-            screen,
-            ..App::default()
-        };
+        let mut app = rich_app();
+        app.screen = screen;
         capture(
             &app,
             &format!("screen-{}", screen.label().to_lowercase().replace(' ', "-")),
@@ -53,70 +126,108 @@ fn every_screen_renders() {
 }
 
 #[test]
-fn home_with_detected_layout() {
-    let app = App {
-        status: EngineStatus {
-            device_connected: true,
-            layout: Some(Layout::Atmos714),
-            ..EngineStatus::default()
-        },
-        ..App::default()
-    };
-    capture(&app, "home-714");
-}
+fn surround_follows_detected_layout() {
+    let mut app = rich_app();
+    app.screen = Screen::Surround;
+    assert_eq!(app.surround_layout(), Layout::Atmos714);
+    let mut ui = Simulator::with_size(IcedSettings::default(), SIZE, app.view());
+    assert!(
+        ui.find("Height elevation").is_ok(),
+        "7.1.4 shows height sliders"
+    );
 
-#[test]
-fn mono_banner() {
-    let app = App {
-        status: EngineStatus {
-            device_connected: true,
+    let mut stereo = App::preview(
+        Settings::default(),
+        StatusSnapshot {
             layout: Some(Layout::Stereo),
-            mono: true,
-            ..EngineStatus::default()
+            ..live_status()
         },
-        ..App::default()
-    };
-    capture(&app, "banner-mono");
-    let mut ui = Simulator::with_size(Settings::default(), SIZE, app.view());
-    assert!(ui.find("Mono audio isn't supported.").is_ok());
+    );
+    stereo.screen = Screen::Surround;
+    let mut ui = Simulator::with_size(IcedSettings::default(), SIZE, stereo.view());
+    assert!(
+        ui.find("Center extraction").is_ok(),
+        "stereo shows upmix sliders"
+    );
+    capture(&stereo, "surround-stereo");
 }
 
 #[test]
-fn nonstandard_banner_and_buttons() {
-    let mut app = App {
-        status: EngineStatus {
-            device_connected: true,
-            layout: Some(Layout::Quad40),
-            nonstandard: true,
-            ..EngineStatus::default()
+fn banners_render() {
+    let mut app = App::preview(
+        Settings::default(),
+        StatusSnapshot {
+            mono: true,
+            ..live_status()
         },
-        ..App::default()
+    );
+    capture(&app, "banner-mono");
+    {
+        let mut ui = Simulator::with_size(IcedSettings::default(), SIZE, app.view());
+        assert!(ui.find("Mono audio isn't supported.").is_ok());
+    }
+
+    app.status = StatusSnapshot {
+        nonstandard: true,
+        layout: Some(Layout::Quad40),
+        ..live_status()
     };
     capture(&app, "banner-nonstandard");
 
-    let messages: Vec<Message> = {
-        let mut ui = Simulator::with_size(Settings::default(), SIZE, app.view());
-        ui.click("Stop until format changes")
-            .expect("button exists");
-        ui.into_messages().collect()
-    };
-    for m in messages {
-        app.update(m);
-    }
-    assert!(app.stopped_until_format_change);
-    assert!(app.nonstandard_dismissed);
+    app.status = live_status();
+    app.import_preview = Some(PresetFile::new(
+        "Club bass",
+        PresetData::EqSlot(ParametricEq::default()),
+    ));
+    capture(&app, "banner-import");
 }
 
 #[test]
-fn sidebar_navigation() {
-    let mut app = App::default();
-    let messages: Vec<Message> = {
-        let mut ui = Simulator::with_size(Settings::default(), SIZE, app.view());
-        ui.click("Auto mode").expect("nav button exists");
-        ui.into_messages().collect()
-    };
-    for m in messages {
-        app.update(m);
+fn clicking_through_the_ui_updates_state() {
+    let mut app = rich_app();
+    for (label, check) in [
+        ("Auto mode", Screen::AutoMode),
+        ("EQ", Screen::Eq),
+        ("Device", Screen::Device),
+    ] {
+        let messages: Vec<Message> = {
+            let mut ui = Simulator::with_size(IcedSettings::default(), SIZE, app.view());
+            ui.click(label).expect("nav button exists");
+            ui.into_messages().collect()
+        };
+        for m in messages {
+            let _ = app.update(m);
+        }
+        assert_eq!(app.screen, check);
     }
-    assert_eq!(app.screen, Screen::AutoMode);
+
+    // EQ: add a band and a new slot.
+    let before = app.settings.eq_slots[1].eq.bands.len();
+    let _ = app.update(Message::BandAdd);
+    assert_eq!(app.settings.eq_slots[1].eq.bands.len(), before + 1);
+    let _ = app.update(Message::EqNew);
+    assert_eq!(app.settings.eq_slots.len(), 3);
+    assert_eq!(app.eq_selected, 2);
+
+    // Auto mode picked Game for cs2 (Spotify is paused).
+    assert_eq!(app.active_preset, Some(eq::PresetKind::Game));
+    let _ = app.update(Message::AutoEnabled(false));
+    assert_eq!(app.active_preset, None, "manual preset defaults to off");
+}
+
+#[test]
+fn import_preview_then_confirm() {
+    let mut app = rich_app();
+    let slots = app.settings.eq_slots.len();
+    app.import_preview = Some(PresetFile::new(
+        "Imported",
+        PresetData::EqSlot(ParametricEq {
+            preamp_db: -1.0,
+            bands: vec![Band::new(BandType::Peak, 500.0, 2.0, 1.0)],
+        }),
+    ));
+    let _ = app.update(Message::ImportConfirm);
+    assert_eq!(app.settings.eq_slots.len(), slots + 1);
+    assert_eq!(app.settings.eq_slots.last().unwrap().name, "Imported");
+    assert!(app.import_preview.is_none());
 }

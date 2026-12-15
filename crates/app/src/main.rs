@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use open_surround::{APP_NAME, App};
+//! Open Surround desktop app. Runs as a daemon: closing the window keeps
+//! audio running in the background (tray icon: Open / Quit).
+//!
+//! `--minimized` starts in the tray (used for start at login).
+
+use open_surround::App;
 
 fn main() -> iced::Result {
-    iced::application(App::new, App::update, App::view)
-        .title(APP_NAME)
+    iced::daemon(App::boot, App::update, App::view_window)
+        .title(App::title)
         .theme(App::theme)
-        .window_size((1100.0, 700.0))
+        .subscription(App::subscription)
         .run()
 }
