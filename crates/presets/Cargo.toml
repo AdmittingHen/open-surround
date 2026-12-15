@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 automode = { path = "../automode" }
 eq = { path = "../eq" }
+hrtf = { path = "../hrtf" }
 layout-detect = { path = "../layout-detect" }
 renderers = { path = "../renderers" }
 serde = { version = "1", features = ["derive"] }

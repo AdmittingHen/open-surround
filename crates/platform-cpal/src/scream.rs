@@ -65,49 +65,9 @@ impl Format {
     }
 }
 
-/// Where each Windows speaker position lands in our 12-channel order,
-/// with a gain. Positions we don't carry are folded into neighbours.
-fn speaker_targets(bit: u32) -> &'static [(usize, f32)] {
-    const H: f32 = std::f32::consts::FRAC_1_SQRT_2;
-    match bit {
-        0 => &[(0, 1.0)],                                  // front left
-        1 => &[(1, 1.0)],                                  // front right
-        2 => &[(2, 1.0)],                                  // front centre
-        3 => &[(3, 1.0)],                                  // LFE
-        4 => &[(4, 1.0)],                                  // back left
-        5 => &[(5, 1.0)],                                  // back right
-        6 => &[(0, H), (2, H)],                            // front left of centre
-        7 => &[(1, H), (2, H)],                            // front right of centre
-        8 => &[(4, H), (5, H)],                            // back centre
-        9 => &[(6, 1.0)],                                  // side left
-        10 => &[(7, 1.0)],                                 // side right
-        11 => &[(8, 0.5), (9, 0.5), (10, 0.5), (11, 0.5)], // top centre
-        12 => &[(8, 1.0)],                                 // top front left
-        13 => &[(8, H), (9, H)],                           // top front centre
-        14 => &[(9, 1.0)],                                 // top front right
-        15 => &[(10, 1.0)],                                // top back left
-        _ => &[],
-    }
-}
-
 /// Mixing rows: for each incoming channel, its targets.
 pub fn routing(fmt: &Format) -> Vec<Vec<(usize, f32)>> {
-    let n = usize::from(fmt.channels);
-    let bits: Vec<u32> = (0..16).filter(|b| fmt.mask & (1 << b) != 0).collect();
-    if bits.len() >= n {
-        bits.iter()
-            .take(n)
-            .map(|b| speaker_targets(*b).to_vec())
-            .collect()
-    } else {
-        // No usable mask: assume the usual order for the channel count.
-        crate::channel_map(n)
-            .into_iter()
-            .map(|slot| vec![(slot, 1.0)])
-            .chain(std::iter::repeat(Vec::new()))
-            .take(n)
-            .collect()
-    }
+    layout_detect::winmask::input_routes(u32::from(fmt.mask), usize::from(fmt.channels))
 }
 
 /// Decode one packet's PCM into 12-channel frames.

@@ -106,16 +106,7 @@ fn find_device(name: &str, output: bool) -> Option<cpal::Device> {
 /// (FL FR FC LFE BL BR SL SR TFL TFR TBL TBR). Windows and macOS both
 /// order surround channels this way for the common layouts.
 pub fn channel_map(device_channels: usize) -> Vec<usize> {
-    match device_channels {
-        1 => vec![0],
-        2 => vec![0, 1],
-        3 => vec![0, 1, 2],
-        // Quad: FL FR BL BR.
-        4 => vec![0, 1, 4, 5],
-        // 5.0: FL FR FC BL BR.
-        5 => vec![0, 1, 2, 4, 5],
-        n => (0..n.min(DEVICE_CHANNELS)).collect(),
-    }
+    layout_detect::winmask::default_slots(device_channels)
 }
 
 /// Settings for one stream pair.

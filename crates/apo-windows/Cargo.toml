@@ -1,0 +1,37 @@
+[package]
+name = "apo-windows"
+description = "Open Surround Audio Processing Object: the COM DLL Windows loads for Direct mode (wraps apo-core)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[lib]
+name = "opensurround_apo"
+# cdylib: the DLL audiodg.exe loads; rlib: lets the tests drive it in-process.
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(windows)'.dependencies]
+apo-core = { path = "../apo-core" }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Apo",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+] }
+windows-core = "0.62"
+windows-registry = "0.6"
+
+# COM requires unsafe code; it is confined to this crate (and checked here
+# with `deny`, opted into per item).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+needless_range_loop = "allow"

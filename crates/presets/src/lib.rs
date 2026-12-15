@@ -9,6 +9,8 @@
 //!
 //! Every import is validated and clamped; nothing in a preset is executed.
 
+pub mod build;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

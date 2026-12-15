@@ -28,18 +28,28 @@
           <!-- Remove the per-user start-at-login entry the app creates. -->
           <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Open Surround" />
         </Component>
-        <Component Id="Docs" Bitness="always64">
+        <!-- One unversioned file per component, so WiX can generate GUIDs. -->
+        <Component Id="License" Bitness="always64">
           <File Source="$(Src)\LICENSE.txt" KeyPath="yes" />
-          <File Source="$(Src)\THIRD_PARTY_NOTICES.md" />
-          <File Source="$(Src)\README.txt" />
-          <File Source="$(Src)\open-surround.ico" />
+        </Component>
+        <Component Id="Notices" Bitness="always64">
+          <File Source="$(Src)\THIRD_PARTY_NOTICES.md" KeyPath="yes" />
+        </Component>
+        <Component Id="Readme" Bitness="always64">
+          <File Source="$(Src)\README.txt" KeyPath="yes" />
+        </Component>
+        <Component Id="IconFile" Bitness="always64">
+          <File Source="$(Src)\open-surround.ico" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
 
     <Feature Id="Main" Title="Open Surround">
       <ComponentRef Id="App" />
-      <ComponentRef Id="Docs" />
+      <ComponentRef Id="License" />
+      <ComponentRef Id="Notices" />
+      <ComponentRef Id="Readme" />
+      <ComponentRef Id="IconFile" />
     </Feature>
   </Package>
 </Wix>

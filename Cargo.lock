@@ -104,6 +104,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "apo-core"
+version = "0.1.0"
+dependencies = [
+ "assert_no_alloc",
+ "dsp-core",
+ "eq",
+ "layout-detect",
+ "presets",
+ "renderers",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "apo-windows"
+version = "0.1.0"
+dependencies = [
+ "apo-core",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-registry",
+]
+
+[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3053,6 +3077,7 @@ dependencies = [
  "automode",
  "directories",
  "eq",
+ "hrtf",
  "layout-detect",
  "renderers",
  "serde",

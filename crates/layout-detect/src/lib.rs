@@ -10,6 +10,8 @@
 
 use dsp_core::{DEVICE_CHANNELS, dbfs_to_mean_square};
 
+pub mod winmask;
+
 /// Channel order of the Open Surround device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
