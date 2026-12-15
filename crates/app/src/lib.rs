@@ -170,6 +170,8 @@ pub enum Message {
     MakeDefaultOutput,
     RefreshOutputs,
     CaptureDevice(String),
+    DirectSet(String, bool),
+    DirectDone(Result<(), String>),
     WindowsMode(presets::WindowsMode),
     OpenSoundSettings,
     RestartAudio,
@@ -197,6 +199,11 @@ pub struct App {
     pub os: platform::Os,
     /// Windows: candidate virtual cables (and other playback devices).
     pub cables: Vec<String>,
+    /// Windows Direct mode: playback devices and our state on them.
+    pub direct_endpoints: Vec<platform::DirectEndpoint>,
+    pub direct_busy: bool,
+    direct_revision: u64,
+    direct_written: Option<(Settings, Option<PresetKind>)>,
     pub playing: Vec<PlayingApp>,
     pub decision: Option<Decision>,
     /// Dynamic preset currently in use (from Auto mode or manual choice).
@@ -268,6 +275,10 @@ impl App {
             virtual_device: platform::VirtualDevice::linux(),
             os: platform::OS,
             cables: Vec::new(),
+            direct_endpoints: Vec::new(),
+            direct_busy: false,
+            direct_revision: 0,
+            direct_written: None,
             playing: Vec::new(),
             decision: None,
             known: KnownApps::builtin(),
@@ -352,6 +363,7 @@ impl App {
             }
         }
         self.cables = cables;
+        self.direct_endpoints = platform::direct_endpoints();
     }
 
     fn stop_audio(&mut self) {
@@ -852,6 +864,22 @@ impl App {
                 self.changed();
                 self.refresh_devices();
             }
+            Message::DirectSet(id, on) => {
+                self.direct_busy = true;
+                return Task::perform(
+                    async move { platform::direct_set(&id, on) },
+                    Message::DirectDone,
+                );
+            }
+            Message::DirectDone(r) => {
+                self.direct_busy = false;
+                match r {
+                    Ok(()) => self.info("Done. Windows audio restarted with the change."),
+                    Err(e) => self.error(e),
+                }
+                self.refresh_devices();
+                self.start_audio();
+            }
             Message::OpenSoundSettings => {
                 if let Err(e) = platform::open_sound_settings() {
                     self.error(format!("Could not open sound settings: {e}"));
@@ -914,6 +942,19 @@ impl App {
 
     fn tick(&mut self) -> Task<Message> {
         self.ticks += 1;
+        // Windows Direct mode: hand changed settings to the APO.
+        if self.settings.windows_mode == presets::WindowsMode::Direct
+            && cfg!(windows)
+            && self.store.is_some()
+        {
+            let now = (self.settings.clone(), self.active_preset);
+            if self.direct_written.as_ref() != Some(&now) {
+                self.direct_revision += 1;
+                if platform::write_direct_config(&now.0, now.1, self.direct_revision).is_ok() {
+                    self.direct_written = Some(now);
+                }
+            }
+        }
         // Windows / macOS: the tray needs the running event loop, so it is
         // created on the first tick. Without one, keep a window open.
         if Tray::deferred() && self.ticks == 1 && self.store.is_some() {

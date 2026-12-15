@@ -112,12 +112,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Release build
-        run: cargo build --release --locked -p open-surround
+        run: cargo build --release --locked -p open-surround -p apo-windows
       - name: Stage files
         shell: bash
         run: |
           mkdir -p stage dist/windows
-          cp target/release/open-surround.exe stage/
+          cp target/release/open-surround.exe target/release/opensurround-direct.exe target/release/opensurround_apo.dll stage/
           cp LICENSE stage/LICENSE.txt
           cp THIRD_PARTY_NOTICES.md packaging/windows/README.txt packaging/windows/open-surround.ico stage/
       - name: Installer (.exe, NSIS)
@@ -140,6 +140,8 @@ jobs:
           Start-Process $setup.FullName -ArgumentList "/S" -Wait
           if (-not (Test-Path "C:\Program Files\Open Surround\open-surround.exe")) { throw "not installed" }
           if (-not (Test-Path "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenSurround")) { throw "no uninstall entry" }
+          if (-not (Test-Path "C:\Program Files\Open Surround\opensurround_apo.dll")) { throw "APO not installed" }
+          & "C:\Program Files\Open Surround\opensurround-direct.exe" list
           Start-Process "C:\Program Files\Open Surround\Uninstall.exe" -ArgumentList "/S" -Wait
           Start-Sleep -Seconds 3
           if (Test-Path "C:\Program Files\Open Surround\open-surround.exe") { throw "not uninstalled" }

@@ -91,6 +91,26 @@ pub fn virtual_device(settings: &Settings) -> VirtualDevice {
     #[cfg(cpal_backend)]
     {
         use platform_cpal::{CaptureSource, cables};
+        if cfg!(windows) && settings.windows_mode == presets::WindowsMode::Direct {
+            let on: Vec<String> = direct_endpoints()
+                .into_iter()
+                .filter(|e| e.attached)
+                .map(|e| e.name)
+                .collect();
+            return VirtualDevice {
+                name: if on.is_empty() {
+                    "No device yet".into()
+                } else {
+                    on.join(", ")
+                },
+                found: !on.is_empty(),
+                // The device's own format decides; headphones are stereo.
+                channels: 2,
+                max_channels: 8,
+                product: Some("Direct mode".into()),
+                product_url: None,
+            };
+        }
         if cfg!(windows) && settings.windows_mode == presets::WindowsMode::AdvancedScream {
             // Scream's format is only known once packets arrive; it carries
             // up to 7.1 (its channel mask has no top-back-right position).
@@ -188,7 +208,9 @@ fn capture_source(settings: &Settings) -> Result<platform_cpal::CaptureSource, S
     match settings.windows_mode {
         presets::WindowsMode::Standard => {}
         presets::WindowsMode::Direct => {
-            return Err("Direct mode (APO) is not available in this build yet. Switch to Standard mode on the Device screen.".into());
+            return Err(
+                "Direct mode processes audio inside Windows; no capture device is used.".into(),
+            );
         }
         presets::WindowsMode::AdvancedScream => {
             return Ok(CaptureSource::Scream(platform_cpal::scream::PORT));
@@ -213,6 +235,83 @@ fn capture_source(settings: &Settings) -> Result<platform_cpal::CaptureSource, S
         .ok_or_else(|| {
             "No virtual cable found. Install VB-Audio Virtual Cable (free), then follow the steps on the Device screen.".into()
         })
+}
+
+/// A playback device for Windows Direct mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectEndpoint {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub attached: bool,
+}
+
+/// Windows playback devices and whether Open Surround is on them.
+pub fn direct_endpoints() -> Vec<DirectEndpoint> {
+    #[cfg(windows)]
+    {
+        opensurround_apo::endpoint::list()
+            .into_iter()
+            .filter(|e| e.active)
+            .map(|e| DirectEndpoint {
+                id: e.id,
+                name: e.name,
+                active: e.active,
+                attached: e.attached,
+            })
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Turn Direct mode on or off for a device. Asks for administrator rights
+/// (UAC) and restarts the Windows audio service.
+pub fn direct_set(id: &str, on: bool) -> Result<(), String> {
+    let helper = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("opensurround-direct.exe");
+    if !helper.exists() {
+        return Err("Direct mode isn't installed (opensurround-direct.exe is missing). Reinstall Open Surround.".into());
+    }
+    let verb = if on { "attach" } else { "detach" };
+    // Only our own GUID-shaped id is passed on; refuse anything else.
+    if !id
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() || matches!(c, '{' | '}' | '-' | '.'))
+    {
+        return Err("unexpected device id".into());
+    }
+    let script = format!(
+        "$p = Start-Process -FilePath '{}' -ArgumentList '{verb}','{id}' -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode",
+        helper.display().to_string().replace('\'', "''")
+    );
+    let status = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", &script])
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Windows didn't allow the change (administrator rights are needed).".into())
+    }
+}
+
+/// Hand the current settings to the APO.
+pub fn write_direct_config(
+    settings: &Settings,
+    preset: Option<eq::PresetKind>,
+    revision: u64,
+) -> Result<(), String> {
+    apo_core::SharedConfig::default_location()
+        .write(&apo_core::DirectConfig {
+            revision,
+            settings: settings.clone(),
+            preset,
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Open the OS sound settings (Windows: classic Sound panel, where the
@@ -323,6 +422,25 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
     }
     #[cfg(cpal_backend)]
     {
+        if settings.windows_mode == presets::WindowsMode::Direct && cfg!(windows) {
+            // The APO does the processing inside Windows. Keep an idle host
+            // so the rest of the app works the same; Auto mode watches the
+            // device(s) Open Surround is attached to.
+            let (engine, warning) = build_engine(settings, 48_000);
+            let channels = engine.output_channels();
+            let backend = runtime::NullBackend::new(48_000, channels);
+            let controller = Host::spawn(Box::new(backend), engine, host_cfg);
+            let capture = direct_endpoints()
+                .into_iter()
+                .find(|e| e.attached)
+                .map(|e| e.name)
+                .unwrap_or_default();
+            return Ok(Running {
+                controller,
+                capture,
+                warning,
+            });
+        }
         let src = capture_source(settings)?;
         // The engine runs at the capture side's rate; the output stream
         // converts if the real device differs.

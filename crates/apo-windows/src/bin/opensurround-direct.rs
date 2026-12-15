@@ -35,6 +35,18 @@ fn main() {
                 fail("missing endpoint id".into())
             };
             let r = if args[0] == "attach" {
+                // Make sure the APO next to this helper is registered.
+                let dll = std::env::current_exe()
+                    .map(|p| p.with_file_name("opensurround_apo.dll"))
+                    .map_err(|e| e.to_string());
+                match dll {
+                    Ok(dll) if dll.exists() => {
+                        if let Err(e) = opensurround_apo::register(&dll.to_string_lossy()) {
+                            fail(format!("register: {e}"));
+                        }
+                    }
+                    _ => fail("opensurround_apo.dll not found next to the helper".into()),
+                }
                 endpoint::attach(id)
             } else {
                 endpoint::detach(id)

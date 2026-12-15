@@ -28,6 +28,12 @@
           <!-- Remove the per-user start-at-login entry the app creates. -->
           <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Open Surround" />
         </Component>
+        <Component Id="DirectHelper" Bitness="always64">
+          <File Id="DirectExe" Source="$(Src)\opensurround-direct.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="DirectApo" Bitness="always64">
+          <File Id="ApoDll" Source="$(Src)\opensurround_apo.dll" KeyPath="yes" />
+        </Component>
         <!-- One unversioned file per component, so WiX can generate GUIDs. -->
         <Component Id="License" Bitness="always64">
           <File Source="$(Src)\LICENSE.txt" KeyPath="yes" />
@@ -44,8 +50,20 @@
       </Directory>
     </StandardDirectory>
 
+    <!-- On uninstall: restore every device's own effects (Direct mode). -->
+    <CustomAction Id="DirectDetachAll" FileRef="DirectExe" ExeCommand="detach-all"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <CustomAction Id="DirectUnregister" FileRef="DirectExe" ExeCommand="unregister"
+                  Execute="deferred" Impersonate="no" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="DirectDetachAll" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+      <Custom Action="DirectUnregister" After="DirectDetachAll" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
     <Feature Id="Main" Title="Open Surround">
       <ComponentRef Id="App" />
+      <ComponentRef Id="DirectHelper" />
+      <ComponentRef Id="DirectApo" />
       <ComponentRef Id="License" />
       <ComponentRef Id="Notices" />
       <ComponentRef Id="Readme" />

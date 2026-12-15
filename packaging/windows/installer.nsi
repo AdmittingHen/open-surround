@@ -59,6 +59,8 @@ Section "Install"
   nsExec::Exec 'taskkill /IM ${EXE} /F'
   SetOutPath "$INSTDIR"
   File "${SRC}\${EXE}"
+  File "${SRC}\opensurround-direct.exe"
+  File "${SRC}\opensurround_apo.dll"
   File "${SRC}\LICENSE.txt"
   File "${SRC}\THIRD_PARTY_NOTICES.md"
   File "${SRC}\README.txt"
@@ -84,9 +86,14 @@ SectionEnd
 Section "Uninstall"
   SetRegView 64
   nsExec::Exec 'taskkill /IM ${EXE} /F'
+  ; Direct mode: give every device its own effects back, then unregister.
+  nsExec::Exec '"$INSTDIR\opensurround-direct.exe" detach-all'
+  nsExec::Exec '"$INSTDIR\opensurround-direct.exe" unregister'
   ; Start-at-login entry the app adds for the current user.
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Open Surround"
   Delete "$INSTDIR\${EXE}"
+  Delete "$INSTDIR\opensurround-direct.exe"
+  Delete "$INSTDIR\opensurround_apo.dll"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\README.txt"

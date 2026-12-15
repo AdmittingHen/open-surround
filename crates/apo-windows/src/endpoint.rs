@@ -40,6 +40,7 @@ pub const EFX_MODES: &str = "{d3993a3f-99c2-4402-b5ec-a92a0367664b},7";
 /// AUDIO_SIGNALPROCESSINGMODE_DEFAULT.
 pub const MODE_DEFAULT: &str = "{c18e2f7e-933d-4965-b7d1-1eef228d2af3}";
 
+const FRIENDLY_NAME: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},14";
 const FRIENDLY_DESC: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
 const FRIENDLY_ADAPTER: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},6";
 
@@ -75,7 +76,11 @@ pub fn list() -> Vec<Endpoint> {
         let adapter = props
             .as_ref()
             .and_then(|p| p.get_string(FRIENDLY_ADAPTER).ok());
+        let full = props
+            .as_ref()
+            .and_then(|p| p.get_string(FRIENDLY_NAME).ok());
         let name = match (desc, adapter) {
+            _ if full.is_some() => full.unwrap_or_default(),
             (Some(d), Some(a)) => format!("{d} ({a})"),
             (Some(d), None) => d,
             (None, _) => id.clone(),

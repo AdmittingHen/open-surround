@@ -19,6 +19,7 @@ path = "src/main.rs"
 
 [dependencies]
 iced = { version = "0.14", features = ["fira-sans", "canvas", "smol"] }
+apo-core = { path = "../apo-core" }
 automode = { path = "../automode" }
 dsp-core = { path = "../dsp-core" }
 eq = { path = "../eq" }
@@ -43,6 +44,9 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 platform-cpal = { path = "../platform-cpal" }
 tray-icon = { version = "0.28", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+apo-windows = { path = "../apo-windows" }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

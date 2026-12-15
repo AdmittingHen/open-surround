@@ -8,9 +8,9 @@
 | M2 — GUI | ✅ Done | All seven screens, banners, tray (Linux ksni; Windows/macOS tray-icon), start at login, daemon mode, headless screenshot tests including per-OS Device screens |
 | M3 — EQ | ✅ Done | Unlimited parametric slots, AutoEq import, headphone correction, Music/Game/Movie dynamic EQ with intensity |
 | M4 — Auto mode | ✅ Done | Known-app database + overrides, priority, fallback; app detection on Linux (PulseAudio), Windows (cable audio sessions) and macOS (Core Audio process objects, 14.4+) |
-| M5 — macOS | 🟡 Built, awaiting runner | cpal capture from the "Open Surround" driver (BlackHole fork built in CI, 12 ch, own UUID), .pkg/.dmg. The installer smoke test checks the device appears; macOS runners are often unavailable |
+| M5 — macOS | ✅ Built and smoke-tested | cpal capture from the "Open Surround" driver (BlackHole fork built in CI, 12 ch, own UUID); Auto mode via Core Audio process objects. On a clean runner the .pkg installs and the device appears as "Open Surround — 12 ch @ 48000 Hz"; uninstall removes it |
 | M6a — Windows Standard | ✅ Built | WASAPI loopback of VB-Cable / Hi-Fi Cable / Voicemeeter / VAC with capability display and setup steps |
-| M6b — Windows Direct (APO) | ⏳ Next | |
+| M6b — Windows Direct (APO) | ✅ Built, CI-tested in-process | COM APO (endpoint effect) wrapping the engine; settings handed over via `%ProgramData%\OpenSurround\direct.json`; per-device on/off with backup and restore of the device's own effects; tested on Windows CI by driving the COM interfaces and a real attach/detach. Needs a listening test on real hardware |
 | M6c — Windows Advanced | 🟡 Scream done | Scream receiver (UDP, up to 7.1) with setup steps; the Open Surround test-signed driver is still to do |
 | M7 — Installers & releases | ✅ Built | Windows NSIS .exe + .msi + portable zip; macOS .pkg + .dmg; Linux .deb, .rpm, AppImage, tarball, Arch PKGBUILD; install/uninstall smoke tests; `v*` tags publish a release. Flatpak still to do |
 | M8 — Tuning | ⏳ | |

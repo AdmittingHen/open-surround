@@ -1395,8 +1395,26 @@ fn virtual_device_section(app: &App) -> Element<'_, Message> {
                     );
                 }
                 WindowsMode::Direct => {
-                    c = c.push(text("Processes audio right on your headphones or speakers with an Audio Processing Object — no cable needed. Needs administrator rights to install. Some devices with their own enhancements don't allow it.").size(13));
-                    c = c.push(status(false, String::new(), "Not available in this build yet.".into()));
+                    c = c.push(text("Processes audio right on your headphones or speakers inside Windows — no cable needed. Turning it on needs administrator rights and briefly restarts Windows audio. Surround input is limited to what the device is set to (headphones are usually stereo; speakers can be set to 5.1 or 7.1).").size(13));
+                    if app.direct_endpoints.is_empty() {
+                        c = c.push(status(false, String::new(), "No playback devices found.".into()));
+                    }
+                    for e in &app.direct_endpoints {
+                        let label = if e.attached { "Turn off" } else { "Turn on" };
+                        c = c.push(
+                            row![
+                                text(if e.attached { "●" } else { "○" }).size(14),
+                                text(e.name.as_str()).size(14).width(Length::Fill),
+                                button(text(label))
+                                    .style(if e.attached { button::secondary } else { button::primary })
+                                    .on_press_maybe((!app.direct_busy).then(|| {
+                                        Message::DirectSet(e.id.clone(), !e.attached)
+                                    })),
+                            ]
+                            .spacing(10)
+                            .align_y(Alignment::Center),
+                        );
+                    }
                 }
                 WindowsMode::AdvancedScream => {
                     c = c.push(text("Scream is a free virtual sound card (up to 7.1) that sends what Windows plays to it over the local network. Open Surround receives it on this PC. Windows only loads the Scream driver with test signing turned on, which shows a \"Test Mode\" watermark and can conflict with anti-cheat software.").size(13));

@@ -274,8 +274,22 @@ fn device_screen_per_os() {
     app.cables.clear();
     capture(&app, "device-windows-no-cable");
 
-    // Windows, Direct mode selected.
+    // Windows, Direct mode: on for the headphones, off for the speakers.
     app.settings.windows_mode = WindowsMode::Direct;
+    app.direct_endpoints = vec![
+        open_surround::platform::DirectEndpoint {
+            id: "{1}".into(),
+            name: "Headphones (USB Audio)".into(),
+            active: true,
+            attached: true,
+        },
+        open_surround::platform::DirectEndpoint {
+            id: "{2}".into(),
+            name: "Speakers (Realtek(R) Audio)".into(),
+            active: true,
+            attached: false,
+        },
+    ];
     capture(&app, "device-windows-direct");
 
     // macOS with the driver installed.
