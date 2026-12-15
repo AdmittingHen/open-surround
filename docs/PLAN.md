@@ -206,7 +206,7 @@ Background (verify): since Windows 10, kernel-mode drivers must be signed throug
 
 ### 5.2 macOS (15 Sequoia+)
 
-- **Driver:** AudioServerPlugIn in C (`drivers/macos-hal`), a **fork of BlackHole** (GPLv3 — now license-compatible because the project is AGPLv3; BlackHole only requires a commercial license for non-GPLv3 projects). Rename device to "Open Surround", bundle ID `org.bennas.opensurround.driver`, configure 12 channels and the supported rates, keep GPLv3 headers and credit Existential Audio. Fallback if the fork proves unsuitable: Apple's sample HAL plug-in.
+- **Driver:** AudioServerPlugIn in C (`drivers/macos-hal`), a **fork of BlackHole** (GPLv3 — now license-compatible because the project is AGPLv3; BlackHole only requires a commercial license for non-GPLv3 projects). Rename device to "Open Surround", bundle ID `org.bennas.opensurround.driver`, configure 12 channels and the supported rates, keep GPLv3 headers and credit Existential Audio.
 - Device exposes a 12-channel output stream and a loopback input stream the app reads (shared memory ring buffer).
 - The plug-in records each client's **process ID and bundle ID** (from client info on add-client) and publishes them to the app for Auto mode.
 - **Unsigned distribution:** ad-hoc sign all binaries (`codesign -s -`; Apple Silicon requires at least ad-hoc). Installer (`.pkg`) needs admin to place the plug-in in `/Library/Audio/Plug-Ins/HAL` and restart `coreaudiod`. Document the Gatekeeper flow: System Settings → Privacy & Security → **Open Anyway**.
