@@ -4,6 +4,13 @@
 //! Everything here must be real-time safe: no allocation, locking or
 //! blocking inside per-sample or per-block processing functions.
 
+pub mod biquad;
+pub mod conv;
+pub mod delay;
+pub mod limiter;
+
+pub use realfft::num_complex::Complex32;
+
 /// Number of channels the Open Surround device always delivers (7.1.4).
 pub const DEVICE_CHANNELS: usize = 12;
 
@@ -31,6 +38,18 @@ pub fn mean_square_to_dbfs(ms: f32) -> f32 {
 #[inline]
 pub fn dbfs_to_mean_square(db: f32) -> f32 {
     10f32.powf(db / 10.0)
+}
+
+/// Convert decibels to a linear amplitude factor.
+#[inline]
+pub fn db_to_gain(db: f32) -> f32 {
+    10f32.powf(db / 20.0)
+}
+
+/// Convert a linear amplitude factor to decibels.
+#[inline]
+pub fn gain_to_db(gain: f32) -> f32 {
+    20.0 * gain.max(1e-12).log10()
 }
 
 #[cfg(test)]

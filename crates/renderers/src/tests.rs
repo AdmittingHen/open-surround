@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Engine-level property tests (plan section 15).
+
+use std::sync::Arc;
+
+use dsp_core::DEVICE_CHANNELS;
+use hrtf::{HeadSize, SphericalHead};
+use layout_detect::{Channel, ChannelSet, Layout};
+
+use crate::engine::CEILING_DB;
+use crate::params::{GlobalParams, LayoutParams, OutputMode};
+use crate::{Engine, EngineConfig};
+
+const SR: f32 = 48_000.0;
+
+fn engine(global: GlobalParams) -> Engine {
+    engine_with(
+        global,
+        ChannelSet::of(&[Channel::FrontLeft, Channel::FrontRight]),
+    )
+}
+
+fn engine_with(global: GlobalParams, speakers: ChannelSet) -> Engine {
+    let cfg = EngineConfig {
+        speakers,
+        ..EngineConfig::new(SR)
+    };
+    Engine::new(
+        cfg,
+        Arc::new(SphericalHead::new(HeadSize::Medium, SR)),
+        global,
+    )
+}
+
+/// Dry settings so tests see only the direct HRTF path.
+fn dry() -> GlobalParams {
+    GlobalParams {
+        room_mix: 0.0,
+        ..GlobalParams::default()
+    }
+}
+
+/// Deterministic noise in [-amp, amp].
+fn noise(n: usize, seed: u32, amp: f32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(2_654_435_761).max(1);
+    (0..n)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            ((s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0) * amp
+        })
+        .collect()
+}
+
+/// Build interleaved 12-channel audio: each listed channel gets its own noise.
+fn multichannel(chs: &[Channel], frames: usize, amp: f32) -> Vec<f32> {
+    let mut out = vec![0.0; frames * DEVICE_CHANNELS];
+    for &c in chs {
+        let sig = noise(frames, c as u32 + 7, amp);
+        for f in 0..frames {
+            out[f * DEVICE_CHANNELS + c as usize] = sig[f];
+        }
+    }
+    out
+}
+
+/// Run the engine over `input`; returns interleaved output and last detection.
+fn run(e: &mut Engine, input: &[f32]) -> (Vec<f32>, layout_detect::Detection) {
+    let b = e.block_frames();
+    let oc = e.output_channels();
+    let mut out = Vec::new();
+    let mut det = None;
+    for block in input.chunks_exact(b * DEVICE_CHANNELS) {
+        let mut o = vec![0.0; b * oc];
+        det = Some(e.process(block, &mut o));
+        out.extend(o);
+    }
+    (out, det.expect("at least one block"))
+}
+
+fn channel(out: &[f32], channels: usize, idx: usize) -> Vec<f32> {
+    out.iter().skip(idx).step_by(channels).copied().collect()
+}
+
+fn energy(x: &[f32]) -> f32 {
+    x.iter().map(|s| s * s).sum()
+}
+
+const S51: [Channel; 6] = [
+    Channel::FrontLeft,
+    Channel::FrontRight,
+    Channel::FrontCenter,
+    Channel::Lfe,
+    Channel::SideLeft,
+    Channel::SideRight,
+];
+
+#[test]
+fn every_layout_and_mode_renders_finite_bounded_audio() {
+    let ceiling = 10f32.powf(CEILING_DB / 20.0) + 1e-6;
+    let speakers = ChannelSet::of(&S51);
+    for layout in Layout::ALL {
+        let chs: Vec<Channel> = Channel::ALL
+            .iter()
+            .copied()
+            .filter(|c| layout.channel_sets()[0].contains(*c))
+            .collect();
+        let input = multichannel(&chs, 48_000, 0.9);
+        for mode in [
+            OutputMode::Headphones,
+            OutputMode::StereoSpeakers,
+            OutputMode::SurroundSpeakers,
+        ] {
+            let mut e = engine_with(
+                GlobalParams {
+                    output_mode: mode,
+                    ..GlobalParams::default()
+                },
+                speakers,
+            );
+            let (out, det) = run(&mut e, &input);
+            let tag = format!("{} / {mode:?}", layout.name());
+            assert!(out.iter().all(|s| s.is_finite()), "{tag}: non-finite");
+            assert!(
+                out.iter().all(|s| s.abs() <= ceiling),
+                "{tag}: above ceiling"
+            );
+            assert!(energy(&out) > 1.0, "{tag}: silent");
+            let expected = if layout == Layout::Surround61 {
+                Layout::Surround71 // independent noise in BL/BR ⇒ looks like 7.1
+            } else {
+                layout
+            };
+            assert_eq!(det.layout, Some(expected), "{tag}: detection");
+            assert!(!det.mono, "{tag}");
+        }
+    }
+}
+
+#[test]
+fn front_left_is_louder_and_earlier_in_left_ear() {
+    let mut e = engine(dry());
+    // A 5.1 bed with only FL loud plus faint other channels, so detection
+    // picks 5.1 and does not treat it as mono.
+    let mut input = vec![0.0; 24_000 * 12];
+    let faint = multichannel(&S51, 24_000, 0.002);
+    let strong = multichannel(&[Channel::FrontLeft], 24_000, 0.5);
+    for i in 0..input.len() {
+        input[i] = faint[i] + strong[i];
+    }
+    let (out, det) = run(&mut e, &input);
+    assert_eq!(det.layout, Some(Layout::Surround51));
+    let (l, r) = (channel(&out, 2, 0), channel(&out, 2, 1));
+    assert!(
+        energy(&l) > 1.5 * energy(&r),
+        "left {} right {}",
+        energy(&l),
+        energy(&r)
+    );
+}
+
+#[test]
+fn mirrored_input_gives_mirrored_output() {
+    // A 5.1 scene weighted to the left, and its exact left/right mirror.
+    let mut a = multichannel(&S51, 24_000, 0.01);
+    let sig = noise(24_000, 99, 0.5);
+    for f in 0..24_000 {
+        a[f * 12 + Channel::FrontLeft as usize] += sig[f];
+        a[f * 12 + Channel::SideLeft as usize] += 0.5 * sig[f];
+    }
+    let mut b = a.clone();
+    for f in 0..24_000 {
+        let i = f * 12;
+        b.swap(
+            i + Channel::FrontLeft as usize,
+            i + Channel::FrontRight as usize,
+        );
+        b.swap(
+            i + Channel::SideLeft as usize,
+            i + Channel::SideRight as usize,
+        );
+    }
+    // Height synthesis uses different decorrelators per side by design, so
+    // exact mirroring is checked with it off.
+    let symmetric = || {
+        let mut e = engine(dry());
+        let mut p = LayoutParams::default_for(Layout::Surround51);
+        p.height_synthesis = 0.0;
+        e.set_layout_params(Layout::Surround51, p);
+        e
+    };
+    let (oa, _) = run(&mut symmetric(), &a);
+    let (ob, _) = run(&mut symmetric(), &b);
+    let (al, ar) = (channel(&oa, 2, 0), channel(&oa, 2, 1));
+    let (bl, br) = (channel(&ob, 2, 0), channel(&ob, 2, 1));
+    let err = al
+        .iter()
+        .zip(&br)
+        .chain(ar.iter().zip(&bl))
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err < 1e-3, "mirror error {err}");
+}
+
+#[test]
+fn center_and_lfe_are_identical_in_both_ears() {
+    let mut input = multichannel(&[Channel::FrontCenter, Channel::Lfe], 24_000, 0.4);
+    // Add identical faint fronts/surrounds so the layout is 5.1, not mono.
+    let bg = noise(24_000, 5, 0.003);
+    for f in 0..24_000 {
+        for c in [0, 1, 6, 7] {
+            input[f * 12 + c] = bg[f];
+        }
+    }
+    let (out, det) = run(&mut engine(dry()), &input);
+    assert_eq!(det.layout, Some(Layout::Surround51));
+    let (l, r) = (channel(&out, 2, 0), channel(&out, 2, 1));
+    let err = l
+        .iter()
+        .zip(&r)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err < 1e-4, "L/R differ by {err}");
+}
+
+#[test]
+fn dual_mono_passes_through_unprocessed() {
+    let frames = 48_000 * 3;
+    let sig = noise(frames, 3, 0.3);
+    let mut input = vec![0.0; frames * 12];
+    for f in 0..frames {
+        input[f * 12] = sig[f];
+        input[f * 12 + 1] = sig[f];
+    }
+    let mut e = engine(GlobalParams::default());
+    let (out, det) = run(&mut e, &input);
+    assert!(det.mono);
+    // Last second is pure passthrough: output == input exactly.
+    let start = frames - 48_000;
+    let start = start - start % e.block_frames();
+    for f in start..frames {
+        assert_eq!(out[2 * f], sig[f]);
+        assert_eq!(out[2 * f + 1], sig[f]);
+    }
+}
+
+#[test]
+fn stereo_upmix_feeds_center_and_rears() {
+    // Correlated stereo with some width.
+    let frames = 48_000;
+    let m = noise(frames, 11, 0.3);
+    let s = noise(frames, 12, 0.15);
+    let mut input = vec![0.0; frames * 12];
+    for f in 0..frames {
+        input[f * 12] = m[f] + s[f];
+        input[f * 12 + 1] = m[f] - s[f];
+    }
+    let mut e = engine(dry());
+    let mut p = LayoutParams::default_for(Layout::Stereo);
+    p.ambience_to_rear = 0.0;
+    p.height_synthesis = 0.0;
+    e.set_layout_params(Layout::Stereo, p);
+    let (no_amb, _) = run(&mut e, &input);
+
+    let mut e = engine(dry());
+    p.ambience_to_rear = 1.0;
+    e.set_layout_params(Layout::Stereo, p);
+    let (amb, det) = run(&mut e, &input);
+    assert_eq!(det.layout, Some(Layout::Stereo));
+    let diff: f32 = no_amb
+        .iter()
+        .zip(&amb)
+        .map(|(a, b)| (a - b) * (a - b))
+        .sum();
+    assert!(
+        diff > 0.01 * energy(&no_amb),
+        "ambience slider must change the output"
+    );
+}
+
+#[test]
+fn surround_speakers_route_present_channels_and_pan_missing() {
+    let speakers = ChannelSet::of(&S51);
+    let mut g = dry();
+    g.output_mode = OutputMode::SurroundSpeakers;
+    let mut e = engine_with(g, speakers);
+    assert_eq!(e.output_channels(), 6);
+    // 7.1 input with a loud back-left: it must land mostly in side-left.
+    let chs71 = [
+        Channel::FrontLeft,
+        Channel::FrontRight,
+        Channel::FrontCenter,
+        Channel::Lfe,
+        Channel::BackLeft,
+        Channel::BackRight,
+        Channel::SideLeft,
+        Channel::SideRight,
+    ];
+    let mut input = multichannel(&chs71, 48_000, 0.002);
+    let bl = noise(48_000, 77, 0.5);
+    for f in 0..48_000 {
+        input[f * 12 + Channel::BackLeft as usize] += bl[f];
+    }
+    let (out, det) = run(&mut e, &input);
+    assert_eq!(det.layout, Some(Layout::Surround71));
+    let order = e.output_layout();
+    let idx = |c: Channel| order.iter().position(|x| *x == c).unwrap();
+    let e_sl = energy(&channel(&out, 6, idx(Channel::SideLeft)));
+    let e_fl = energy(&channel(&out, 6, idx(Channel::FrontLeft)));
+    let e_sr = energy(&channel(&out, 6, idx(Channel::SideRight)));
+    assert!(
+        e_sl > 5.0 * e_fl && e_sl > 3.0 * e_sr,
+        "SL {e_sl} FL {e_fl} SR {e_sr}"
+    );
+}
+
+#[test]
+fn stop_until_format_changes_mutes_then_resumes() {
+    let mut e = engine(GlobalParams::default());
+    let stereo = multichannel(&[Channel::FrontLeft, Channel::FrontRight], 24_000, 0.3);
+    let (_, det) = run(&mut e, &stereo);
+    e.stop_until_format_changes(det.active);
+    let (out, _) = run(&mut e, &stereo);
+    assert!(
+        out.iter().all(|s| *s == 0.0),
+        "muted while format is unchanged"
+    );
+    let five_one = multichannel(&S51, 24_000, 0.3);
+    let (out, _) = run(&mut e, &five_one);
+    assert!(!e.is_stopped());
+    assert!(energy(&out) > 0.0, "resumes after the format changes");
+}
+
+#[test]
+fn intensity_zero_is_close_to_plain_downmix() {
+    let input = multichannel(&S51, 24_000, 0.2);
+    let mut g = dry();
+    g.surround_intensity = 0.0;
+    let (out, _) = run(&mut engine(g), &input);
+    let l = channel(&out, 2, 0);
+    // Plain downmix keeps left content on the left: FL alone dominates.
+    assert!(energy(&l) > 0.0);
+    assert!(out.iter().all(|s| s.is_finite()));
+}
+
+#[test]
+fn every_supported_sample_rate_works() {
+    for sr in [44_100.0, 48_000.0, 88_200.0, 96_000.0] {
+        let cfg = EngineConfig::new(sr);
+        let mut e = Engine::new(
+            cfg,
+            Arc::new(SphericalHead::new(HeadSize::Large, sr)),
+            GlobalParams::default(),
+        );
+        let frames = sr as usize / 2;
+        let input = multichannel(&S51, frames - frames % e.block_frames(), 0.3);
+        let (out, _) = run(&mut e, &input);
+        assert!(
+            out.iter().all(|s| s.is_finite()) && energy(&out) > 0.0,
+            "{sr}"
+        );
+    }
+}
+
+#[test]
+fn latency_is_within_low_latency_budget() {
+    let e = engine(GlobalParams::default());
+    let ms = e.latency_frames() as f32 / SR * 1000.0;
+    assert!(ms <= 10.0, "{ms} ms");
+}

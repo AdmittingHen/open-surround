@@ -1,0 +1,16 @@
+[package]
+name = "hrtf"
+description = "Head-related impulse responses for Open Surround: built-in head model and SOFA files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+realfft = "3.5"
+sofar = { version = "0.4", default-features = false, features = ["resample"] }
+
+[lints]
+workspace = true

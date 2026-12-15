@@ -1,0 +1,20 @@
+[package]
+name = "renderers"
+description = "Layout interpreters and binaural / crosstalk-cancelled / speaker renderers for Open Surround"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+dsp-core = { path = "../dsp-core" }
+hrtf = { path = "../hrtf" }
+layout-detect = { path = "../layout-detect" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+assert_no_alloc = "1.1"

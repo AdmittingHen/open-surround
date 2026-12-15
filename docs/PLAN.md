@@ -273,7 +273,8 @@ Surround intensity (0 % = plain downmix, 100 % = full virtualization), Room size
 
 ### 7.4 HRTF data
 
-- Primary candidate: **SADIE II** database (University of York): SOFA files at 44.1 / 48 / 96 kHz natively (88.2 kHz resampled at load). **Verify SADIE II license before bundling** (original SADIE was Apache-2.0). Include attribution in THIRD_PARTY_NOTICES.
+- **Built-in default:** an analytic spherical-head HRTF (Brown & Duda model: head shadow, Woodworth ITD, pinna echoes) in small / medium / large head sizes — no third-party data, always available. Implemented in `crates/hrtf`.
+- Primary measured candidate: **SADIE II** database (University of York): SOFA files at 44.1 / 48 / 96 kHz natively (88.2 kHz resampled at load). **Verify SADIE II license before bundling** (original SADIE was Apache-2.0). Include attribution in THIRD_PARTY_NOTICES.
 - Bundle three sets mapped to small / medium / large head. User `.sofa` files validated on load; reject malformed files with a clear error.
 - Cache HRTF filters per sample rate.
 

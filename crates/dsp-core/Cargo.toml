@@ -8,5 +8,8 @@ repository.workspace = true
 authors.workspace = true
 publish = false
 
+[dependencies]
+realfft = "3.5"
+
 [lints]
 workspace = true

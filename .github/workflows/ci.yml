@@ -30,11 +30,16 @@ jobs:
       - name: Linux system libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev pkg-config
+      - name: Fetch a measured HRTF for the SOFA loader test (not redistributed)
+        if: runner.os == 'Linux'
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/kemar.sofa" https://github.com/hoene/libmysofa/raw/main/share/MIT_KEMAR_normal_pinna.sofa
+          echo "OPENSURROUND_TEST_SOFA=$RUNNER_TEMP/kemar.sofa" >> "$GITHUB_ENV"
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets
-      - name: Tests (unit, layout detection, headless UI)
+      - name: Tests (DSP, golden files, RT safety, headless UI)
         run: cargo test --workspace
       - name: Upload UI screenshots
         if: always()
@@ -67,6 +72,8 @@ jobs:
           path: |
             target/release/open-surround
             target/release/open-surround.exe
+            target/release/opensurround-render
+            target/release/opensurround-render.exe
           if-no-files-found: error
 
   licenses:

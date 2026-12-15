@@ -11,3 +11,5 @@ Open Surround's own code is AGPL-3.0-only. This file lists third-party component
 | Scream | user-installed or shipped as separate binary | MS-PL | Planned (M6c) |
 | SADIE II HRTF database (University of York) | `data/hrtf` | To be verified before bundling | Planned (M0/M8) |
 | AutoEq profiles | import only | MIT | Planned (M3) |
+| MIT KEMAR HRTF (via libmysofa test data) | downloaded by CI for tests only | Not redistributed | CI only |
+| Built-in HRTF model | `crates/hrtf` | Our own implementation of the published Brown & Duda (1998) spherical-head model | In use |
