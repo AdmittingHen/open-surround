@@ -3,7 +3,7 @@
 # from Cargo.lock with flatpak-cargo-generator.py, then runs flatpak-builder.
 app-id: org.bennas.opensurround
 runtime: org.freedesktop.Platform
-runtime-version: '24.08'
+runtime-version: '25.08'
 sdk: org.freedesktop.Sdk
 sdk-extensions:
   - org.freedesktop.Sdk.Extension.rust-stable
