@@ -12,6 +12,7 @@
 //! thread through [`runtime::Backend`].
 
 pub mod cables;
+pub mod sessions;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

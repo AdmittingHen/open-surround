@@ -115,6 +115,9 @@ pub struct Running {
     pub controller: Controller,
     #[cfg(target_os = "linux")]
     pub sink: platform_linux::VirtualSink,
+    /// Capture device name (Windows / macOS).
+    #[cfg(any(windows, target_os = "macos"))]
+    pub capture: String,
     pub warning: Option<String>,
 }
 
@@ -392,6 +395,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
         let rate = platform_cpal::capture_rate(&src).unwrap_or(48_000);
         let (mut engine, warning) = build_engine(settings, rate);
         engine.set_eq(eq_settings(settings, preset));
+        let capture = src.device_name().to_owned();
         let backend = platform_cpal::CpalBackend::open(platform_cpal::CpalConfig {
             capture: src,
             output: settings.output_device.clone(),
@@ -403,6 +407,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
         let controller = Host::spawn(Box::new(backend), engine, host_cfg);
         Ok(Running {
             controller,
+            capture,
             warning,
         })
     }
@@ -431,8 +436,15 @@ pub fn app_poller(running: &Running) -> AppPoller {
         let index = running.sink.index;
         Box::new(move || platform_linux::playing_apps(index).unwrap_or_default())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
+        // Sessions on the cable this stream captures.
+        let name = running.capture.clone();
+        Box::new(move || platform_cpal::sessions::playing_apps(&name).unwrap_or_default())
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        // macOS: Core Audio process objects (macOS 14.4+) — not wired yet.
         let _ = running;
         Box::new(Vec::new)
     }

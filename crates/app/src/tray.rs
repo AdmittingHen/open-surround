@@ -28,6 +28,8 @@ impl TrayQueue {
 pub struct Tray {
     #[cfg(target_os = "linux")]
     _handle: Option<ksni::blocking::Handle<LinuxTray>>,
+    #[cfg(any(windows, target_os = "macos"))]
+    _icon: tray_icon::TrayIcon,
 }
 
 impl std::fmt::Debug for Tray {
@@ -98,11 +100,101 @@ impl Tray {
                 _handle: Some(handle),
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            // Windows / macOS trays are added with their backends (M5/M6).
+            native::start(queue)
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
             let _ = queue;
             None
         }
+    }
+
+    /// Whether the tray must be created from the UI thread after the event
+    /// loop is running (Windows / macOS), rather than at boot.
+    pub const fn deferred() -> bool {
+        cfg!(any(windows, target_os = "macos"))
+    }
+}
+
+/// The tray icon picture: a speaker with sound waves, drawn in code so no
+/// image files are needed. RGBA, `size`×`size`.
+pub fn icon_rgba(size: u32) -> Vec<u8> {
+    let n = size as f32;
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        for x in 0..size {
+            let (fx, fy) = ((x as f32 + 0.5) / n, (y as f32 + 0.5) / n);
+            // Speaker body and cone.
+            let body = (0.12..0.32).contains(&fx) && (0.38..0.62).contains(&fy);
+            let cone = (0.32..0.5).contains(&fx) && (fy - 0.5).abs() < 0.12 + (fx - 0.32) * 1.3;
+            // Two arcs around the cone.
+            let d = ((fx - 0.42).powi(2) + (fy - 0.5).powi(2)).sqrt();
+            let right = fx > 0.55;
+            let arc = right && ((d - 0.24).abs() < 0.04 || (d - 0.38).abs() < 0.04);
+            if body || cone || arc {
+                let i = ((y * size + x) * 4) as usize;
+                // Accent blue, opaque.
+                px[i..i + 4].copy_from_slice(&[0x5b, 0x6b, 0xf5, 0xff]);
+            }
+        }
+    }
+    px
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+mod native {
+    use super::{Tray, TrayEvent, TrayQueue};
+    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    pub fn start(queue: TrayQueue) -> Option<Tray> {
+        let open = MenuItem::new("Open Open Surround", true, None);
+        let quit = MenuItem::new("Quit", true, None);
+        let menu = Menu::new();
+        menu.append(&open).ok()?;
+        menu.append(&PredefinedMenuItem::separator()).ok()?;
+        menu.append(&quit).ok()?;
+        let icon = Icon::from_rgba(super::icon_rgba(32), 32, 32).ok()?;
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_tooltip("Open Surround is running")
+            .with_icon(icon)
+            .with_menu_on_left_click(cfg!(target_os = "macos"))
+            .build()
+            .ok()?;
+        let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
+        let q = queue.clone();
+        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+            if e.id == open_id {
+                q.push(TrayEvent::Open);
+            } else if e.id == quit_id {
+                q.push(TrayEvent::Quit);
+            }
+        }));
+        // Windows: left click opens the window.
+        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = e
+            {
+                queue.push(TrayEvent::Open);
+            }
+        }));
+        Some(Tray { _icon: tray })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn icon_has_the_right_size_and_some_pixels() {
+        let px = super::icon_rgba(32);
+        assert_eq!(px.len(), 32 * 32 * 4);
+        let lit = px.chunks(4).filter(|p| p[3] == 0xff).count();
+        assert!(lit > 80 && lit < 700, "{lit} pixels drawn");
     }
 }

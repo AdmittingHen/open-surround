@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Windows: which apps are playing to the virtual cable (Auto mode input,
+//! plan 9). Reads the cable's audio sessions (`IAudioSessionManager2`) and
+//! each session's process.
+
+use automode::PlayingApp;
+
+/// Apps with an audio session on the playback device `device_name`.
+pub fn playing_apps(device_name: &str) -> Result<Vec<PlayingApp>, String> {
+    #[cfg(windows)]
+    {
+        imp::playing_apps(device_name)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = device_name;
+        Ok(Vec::new())
+    }
+}
+
+#[cfg(windows)]
+mod imp {
+    use automode::PlayingApp;
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    use wasapi::{DeviceEnumerator, Direction, SessionState};
+
+    pub fn playing_apps(device_name: &str) -> Result<Vec<PlayingApp>, String> {
+        // COM for this (worker) thread; harmless if already initialised.
+        let _ = wasapi::initialize_mta();
+        let err = |e: wasapi::WasapiError| e.to_string();
+        let device = DeviceEnumerator::new()
+            .map_err(err)?
+            .get_device_collection(&Direction::Render)
+            .map_err(err)?
+            .get_device_with_name(device_name)
+            .map_err(err)?;
+        let sessions = device
+            .get_iaudiosessionmanager()
+            .map_err(err)?
+            .get_audiosessionenumerator()
+            .map_err(err)?;
+
+        let mut found = Vec::new();
+        for s in &sessions {
+            let Ok(s) = s else { continue };
+            let Ok(pid) = s.get_process_id() else {
+                continue;
+            };
+            // 0 = system sounds; skip ourselves.
+            if pid == 0 || pid == std::process::id() {
+                continue;
+            }
+            let state = s.get_state().unwrap_or(SessionState::Expired);
+            if state == SessionState::Expired {
+                continue;
+            }
+            let display = s.get_display_name().unwrap_or_default();
+            found.push((pid, display, state == SessionState::Active));
+        }
+
+        let pids: Vec<Pid> = found.iter().map(|(p, ..)| Pid::from_u32(*p)).collect();
+        let mut sys = System::new();
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&pids),
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        Ok(found
+            .into_iter()
+            .map(|(pid, display, active)| {
+                let proc = sys.process(Pid::from_u32(pid));
+                let id = proc
+                    .map(|p| p.name().to_string_lossy().into_owned())
+                    .unwrap_or_else(|| format!("pid {pid}"));
+                let path = proc
+                    .and_then(|p| p.exe())
+                    .map(|p| p.to_string_lossy().into_owned());
+                PlayingApp {
+                    display_name: if display.is_empty() || display.starts_with('@') {
+                        id.trim_end_matches(".exe").to_owned()
+                    } else {
+                        display
+                    },
+                    id,
+                    path,
+                    active,
+                }
+            })
+            .collect())
+    }
+}

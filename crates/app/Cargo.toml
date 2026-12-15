@@ -34,6 +34,7 @@ ksni = { version = "0.3", default-features = false, features = ["blocking", "asy
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 platform-cpal = { path = "../platform-cpal" }
+tray-icon = { version = "0.28", default-features = false }
 
 [dev-dependencies]
 iced_test = "0.14"

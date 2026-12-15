@@ -302,7 +302,9 @@ impl App {
         app.refresh_devices();
         app.upmix_prevented = platform::upmix::is_prevented();
         app.autostart_enabled = autostart::is_enabled();
-        app.tray = Tray::start(app.tray_queue.clone());
+        if !Tray::deferred() {
+            app.tray = Tray::start(app.tray_queue.clone());
+        }
 
         // Apply the owner's defaults on first run.
         if app.settings.start_at_login != app.autostart_enabled
@@ -320,7 +322,7 @@ impl App {
         }
         app.start_audio();
         let minimized = std::env::args().any(|a| a == "--minimized");
-        if !minimized || app.tray.is_none() {
+        if !minimized || (app.tray.is_none() && !Tray::deferred()) {
             tasks.push(app.open_window());
         }
         (app, Task::batch(tasks))
@@ -912,6 +914,14 @@ impl App {
 
     fn tick(&mut self) -> Task<Message> {
         self.ticks += 1;
+        // Windows / macOS: the tray needs the running event loop, so it is
+        // created on the first tick. Without one, keep a window open.
+        if Tray::deferred() && self.ticks == 1 && self.store.is_some() {
+            self.tray = Tray::start(self.tray_queue.clone());
+            if self.tray.is_none() && self.window.is_none() {
+                return self.open_window();
+            }
+        }
         if let Some(r) = &self.running {
             let snap = r.controller.status().snapshot();
             if !snap.nonstandard {
