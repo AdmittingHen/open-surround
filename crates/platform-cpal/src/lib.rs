@@ -12,6 +12,8 @@
 //! thread through [`runtime::Backend`].
 
 pub mod cables;
+#[cfg(target_os = "macos")]
+mod macos_procs;
 pub mod scream;
 pub mod sessions;
 

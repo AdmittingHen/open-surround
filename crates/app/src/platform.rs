@@ -451,17 +451,12 @@ pub fn app_poller(running: &Running) -> AppPoller {
         let index = running.sink.index;
         Box::new(move || platform_linux::playing_apps(index).unwrap_or_default())
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        // Sessions on the cable this stream captures.
+        // Windows: sessions on the captured cable. macOS: processes playing
+        // to the Open Surround device.
         let name = running.capture.clone();
         Box::new(move || platform_cpal::sessions::playing_apps(&name).unwrap_or_default())
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        // macOS: Core Audio process objects (macOS 14.4+) — not wired yet.
-        let _ = running;
-        Box::new(Vec::new)
     }
 }
 

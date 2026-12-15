@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Windows: which apps are playing to the virtual cable (Auto mode input,
-//! plan 9). Reads the cable's audio sessions (`IAudioSessionManager2`) and
-//! each session's process.
+//! Which apps are playing to Open Surround (Auto mode input, plan 9).
+//! Windows reads the virtual cable's audio sessions; macOS reads Core Audio
+//! process objects (see `macos_procs`).
 
 use automode::PlayingApp;
 
@@ -11,7 +11,12 @@ pub fn playing_apps(device_name: &str) -> Result<Vec<PlayingApp>, String> {
     {
         imp::playing_apps(device_name)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = device_name;
+        Ok(crate::macos_procs::playing_apps())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = device_name;
         Ok(Vec::new())

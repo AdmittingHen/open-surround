@@ -18,10 +18,18 @@ runtime = { path = "../runtime" }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.28"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
-[lints]
-workspace = true
+# Like the workspace lints, except `unsafe_code` is "deny" rather than
+# "forbid" so the one Core Audio FFI module can opt in.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+needless_range_loop = "allow"
 
 [dev-dependencies]
 hrtf = { path = "../hrtf" }
