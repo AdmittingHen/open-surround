@@ -131,7 +131,7 @@ fn string_value(id: u32, a: &Address) -> Option<String> {
         return None;
     }
     // SAFETY: `s` is a valid CFString until released below.
-    let out = unsafe {
+    unsafe {
         let len = CFStringGetLength(s);
         let cap = CFStringGetMaximumSizeForEncoding(len, CF_UTF8) + 1;
         let mut buf = vec![0u8; cap.max(1) as usize];
@@ -141,8 +141,7 @@ fn string_value(id: u32, a: &Address) -> Option<String> {
             let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
             String::from_utf8_lossy(&buf[..end]).into_owned()
         })
-    };
-    out
+    }
 }
 
 /// Core Audio object ID of the device whose UID starts with `uid_prefix`.
