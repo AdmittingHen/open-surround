@@ -15,10 +15,10 @@ pub mod pactl;
 mod pulse;
 pub mod upmix;
 
-#[cfg(target_os = "linux")]
 /// Application name on our own audio streams.
 pub const APP_NAME: &str = "Open Surround";
 
+#[cfg(target_os = "linux")]
 pub use pulse::PulseBackend;
 
 pub use pactl::{

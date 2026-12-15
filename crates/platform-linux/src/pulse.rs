@@ -152,8 +152,9 @@ impl Backend for PulseBackend {
             self.record = None;
             return Err(BackendError::Disconnected(format!("capture: {e}")));
         }
-        for (s, b) in buf.iter_mut().zip(bytes.chunks_exact(4)) {
-            *s = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let (chunks, _) = bytes.as_chunks::<4>();
+        for (s, b) in buf.iter_mut().zip(chunks) {
+            *s = f32::from_le_bytes(*b);
         }
         Ok(())
     }
@@ -161,8 +162,9 @@ impl Backend for PulseBackend {
     fn write(&mut self, buf: &[f32]) -> Result<(), BackendError> {
         self.ensure_connected()?;
         let bytes = &mut self.out_bytes[..buf.len() * 4];
-        for (b, s) in bytes.chunks_exact_mut(4).zip(buf) {
-            b.copy_from_slice(&s.to_le_bytes());
+        let (chunks, _) = bytes.as_chunks_mut::<4>();
+        for (b, s) in chunks.iter_mut().zip(buf) {
+            *b = s.to_le_bytes();
         }
         if let Err(e) = self.playback.as_ref().expect("connected").write(bytes) {
             self.playback = None;

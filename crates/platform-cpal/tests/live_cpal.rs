@@ -93,8 +93,10 @@ fn live_cpal_round_trip() {
         .expect("parec");
     let energy: f64 = rec
         .stdout
-        .chunks_exact(2)
-        .map(|b| f64::from(i16::from_le_bytes([b[0], b[1]])).powi(2))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f64::from(i16::from_le_bytes(*b)).powi(2))
         .sum();
     assert!(energy > 1e6, "output has signal ({energy})");
 
