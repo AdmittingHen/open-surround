@@ -19,6 +19,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write   # publish UI screenshots to ui-snapshots/<os> branches
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -41,6 +43,21 @@ jobs:
           name: ui-snapshots-${{ matrix.os }}
           path: target/ui-snapshots/*.png
           if-no-files-found: warn
+      # Also publish screenshots to a branch so they can be fetched with plain
+      # git (artifact downloads are not reachable from every review setup).
+      - name: Publish UI screenshots to branch ui-snapshots/${{ matrix.os }}
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          dir="$(mktemp -d)"
+          cp target/ui-snapshots/*.png "$dir"/
+          cd "$dir"
+          git init -q -b snapshots
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -qm "UI snapshots for ${GITHUB_SHA} on ${{ matrix.os }}"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${GITHUB_REPOSITORY}" snapshots:refs/heads/ui-snapshots/${{ matrix.os }}
       - name: Release build
         run: cargo build --workspace --release
       - name: Upload app binary
