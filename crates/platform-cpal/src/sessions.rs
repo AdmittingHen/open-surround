@@ -30,7 +30,7 @@ mod imp {
         let err = |e: wasapi::WasapiError| e.to_string();
         let device = DeviceEnumerator::new()
             .map_err(err)?
-            .get_device_collection(&Direction::Render)
+            .get_device_collection(Direction::Render)
             .map_err(err)?
             .get_device_with_name(device_name)
             .map_err(err)?;
@@ -59,7 +59,9 @@ mod imp {
         }
 
         let pids: Vec<Pid> = found.iter().map(|(p, ..)| Pid::from_u32(*p)).collect();
-        let mut sys = System::new();
+        let Ok(mut sys) = System::new() else {
+            return Ok(Vec::new());
+        };
         sys.refresh_processes_specifics(
             ProcessesToUpdate::Some(&pids),
             true,

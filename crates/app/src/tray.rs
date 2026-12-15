@@ -166,13 +166,13 @@ mod native {
             .ok()?;
         let (open_id, quit_id) = (open.id().clone(), quit.id().clone());
         let q = queue.clone();
-        MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
+        MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e: MenuEvent| {
             if e.id == open_id {
                 q.push(TrayEvent::Open);
             } else if e.id == quit_id {
                 q.push(TrayEvent::Quit);
             }
-        }));
+        })));
         // Windows: left click opens the window.
         TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
             if let TrayIconEvent::Click {
