@@ -9,7 +9,9 @@
 use automode::PlayingApp;
 use presets::Settings;
 use renderers::OutputMode;
-use runtime::{Controller, Host, HostConfig};
+#[cfg(not(pulse_backend))]
+use runtime::Host;
+use runtime::{Controller, HostConfig};
 
 /// A real output device the user can pick.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,13 +33,78 @@ pub use presets::build::{SPEAKER_LAYOUTS, build_engine, eq_settings, load_hrtf, 
 
 /// Platform resources that must live as long as audio runs.
 pub struct Running {
-    pub controller: Controller,
+    pub audio: Audio,
     #[cfg(pulse_backend)]
     pub sink: platform_linux::VirtualSink,
     /// Capture device name (Windows / macOS).
     #[cfg(cpal_backend)]
     pub capture: String,
     pub warning: Option<String>,
+}
+
+/// The audio engine for a session: one stream (everything mixed before
+/// Open Surround sees it), or per-app mixing.
+pub enum Audio {
+    Single(Box<Controller>),
+    Mixer(crate::mixer::Mixer),
+}
+
+impl Running {
+    pub fn status(&self) -> runtime::StatusSnapshot {
+        match &self.audio {
+            Audio::Single(c) => c.status().snapshot(),
+            Audio::Mixer(m) => m.status(),
+        }
+    }
+
+    pub fn shutdown(self) {
+        match self.audio {
+            Audio::Single(c) => drop((*c).shutdown()),
+            Audio::Mixer(m) => m.shutdown(),
+        }
+    }
+
+    pub fn mixer(&self) -> Option<&crate::mixer::Mixer> {
+        match &self.audio {
+            Audio::Mixer(m) => Some(m),
+            Audio::Single(_) => None,
+        }
+    }
+
+    pub fn single(&mut self) -> Option<&mut Controller> {
+        match &mut self.audio {
+            Audio::Single(c) => Some(&mut **c),
+            Audio::Mixer(_) => None,
+        }
+    }
+}
+
+/// Linux: each app stream on the Open Surround sink, captured on its own.
+#[cfg(pulse_backend)]
+struct PulseStreams {
+    sink_index: u32,
+}
+
+#[cfg(pulse_backend)]
+impl crate::mixer::StreamSource for PulseStreams {
+    fn streams(&mut self) -> Vec<(runtime::AppKey, PlayingApp)> {
+        platform_linux::app_streams(self.sink_index)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.index, s.app))
+            .collect()
+    }
+
+    fn open(
+        &mut self,
+        key: runtime::AppKey,
+        rate: u32,
+        block: usize,
+    ) -> Result<(crate::mixer::Handle, rtrb::Consumer<f32>), String> {
+        let (cap, ring) = platform_linux::appcapture::AppCapture::start(key, rate, block)
+            .map_err(|e| format!("could not capture stream {key}: {e} (is parec installed?)"))?;
+        Ok((Box::new(cap), ring))
+    }
 }
 
 /// The device apps play to (shown on the Device screen).
@@ -441,21 +508,38 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
 
     #[cfg(pulse_backend)]
     {
+        // Per-app mixing: every app stream is captured on its own and gets
+        // its own engine (profile, screen placement, volume, pass-through).
+        let _ = (preset, &host_cfg);
         let rate = stream_rate(settings);
-        let (mut engine, warning) = build_engine(settings, rate);
-        engine.set_eq(eq_settings(settings, preset));
+        let (probe, warning) = build_engine(settings, rate);
+        let block = probe.block_frames();
+        let output_layout = probe.output_layout();
+        drop(probe);
         let sink = platform_linux::VirtualSink::ensure(rate).map_err(|e| e.to_string())?;
-        let backend = platform_linux::PulseBackend::new(
+        let backend = platform_linux::PulseBackend::playback_only(
             rate,
-            engine.block_frames(),
-            sink.monitor(),
+            block,
             settings.output_device.clone(),
-            &engine.output_layout(),
+            &output_layout,
         )
         .map_err(|e| e.to_string())?;
-        let controller = Host::spawn(Box::new(backend), engine, host_cfg);
+        let ctl = runtime::MultiHost::spawn(
+            Box::new(backend),
+            runtime::MultiConfig {
+                sample_rate: rate,
+                block,
+                output_mode: settings.global.output_mode,
+                output_layout,
+                enabled: settings.enabled,
+            },
+        );
+        let source = Box::new(PulseStreams {
+            sink_index: sink.index,
+        });
+        let mixer = crate::mixer::Mixer::start(ctl, source, settings, rate, block);
         Ok(Running {
-            controller,
+            audio: Audio::Mixer(mixer),
             sink,
             warning,
         })
@@ -469,14 +553,14 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             let (engine, warning) = build_engine(settings, 48_000);
             let channels = engine.output_channels();
             let backend = runtime::NullBackend::new(48_000, channels);
-            let controller = Host::spawn(Box::new(backend), engine, host_cfg);
+            let controller = Audio::Single(Box::new(Host::spawn(Box::new(backend), engine, host_cfg)));
             let capture = direct_endpoints()
                 .into_iter()
                 .find(|e| e.attached)
                 .map(|e| e.name)
                 .unwrap_or_default();
             return Ok(Running {
-                controller,
+                audio: controller,
                 capture,
                 warning,
             });
@@ -498,7 +582,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
         .map_err(|e| e.to_string())?;
         let controller = Host::spawn(Box::new(backend), engine, host_cfg);
         Ok(Running {
-            controller,
+            audio: Audio::Single(Box::new(controller)),
             capture,
             warning,
         })
@@ -512,7 +596,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
         let backend = runtime::NullBackend::new(rate, channels);
         let controller = Host::spawn(Box::new(backend), engine, host_cfg);
         Ok(Running {
-            controller,
+            audio: Audio::Single(Box::new(controller)),
             warning: Some(warning.unwrap_or_else(|| "No audio backend for this OS.".into())),
         })
     }
@@ -523,6 +607,10 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
 pub type AppPoller = Box<dyn FnOnce() -> Vec<PlayingApp> + Send>;
 
 pub fn app_poller(running: &Running) -> AppPoller {
+    if let Some(m) = running.mixer() {
+        let apps = m.playing();
+        return Box::new(move || apps);
+    }
     #[cfg(pulse_backend)]
     {
         let index = running.sink.index;

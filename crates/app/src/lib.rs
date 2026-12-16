@@ -7,6 +7,7 @@
 
 pub mod autostart;
 pub mod fields;
+pub mod mixer;
 pub mod platform;
 pub mod tray;
 mod ui;
@@ -371,7 +372,7 @@ impl App {
     fn stop_audio(&mut self) {
         // Dropping stops the audio threads, then unloads the virtual sink.
         if let Some(r) = self.running.take() {
-            drop(r.controller.shutdown());
+            r.shutdown();
         }
     }
 
@@ -445,7 +446,12 @@ impl App {
             self.start_audio();
             return;
         }
-        let ctl = &mut running.controller;
+        if let Some(m) = running.mixer() {
+            m.apply(&self.settings);
+            self.applied = self.settings.clone();
+            return;
+        }
+        let Some(ctl) = running.single() else { return };
         let (new, old) = (&self.settings, &self.applied);
         if new.global != old.global && ctl.set_global(new.global).is_err() {
             self.start_audio();
@@ -482,10 +488,8 @@ impl App {
     fn set_preset(&mut self, preset: Option<PresetKind>) {
         if preset != self.active_preset {
             self.active_preset = preset;
-            if let Some(r) = &self.running {
-                let _ = r
-                    .controller
-                    .set_eq(platform::eq_settings(&self.settings, preset));
+            if let Some(c) = self.running.as_mut().and_then(|r| r.single()) {
+                let _ = c.set_eq(platform::eq_settings(&self.settings, preset));
             }
         }
     }
@@ -555,8 +559,8 @@ impl App {
             Message::DismissNonstandard => self.nonstandard_dismissed = true,
             Message::StopUntilFormatChanges => {
                 self.nonstandard_dismissed = true;
-                if let Some(r) = &self.running {
-                    let _ = r.controller.stop_until_format_changes();
+                if let Some(c) = self.running.as_mut().and_then(|r| r.single()) {
+                    let _ = c.stop_until_format_changes();
                 }
             }
             Message::Global(f, v) => {
@@ -990,7 +994,7 @@ impl App {
             }
         }
         if let Some(r) = &self.running {
-            let snap = r.controller.status().snapshot();
+            let snap = r.status();
             if !snap.nonstandard {
                 self.nonstandard_dismissed = false;
             }
