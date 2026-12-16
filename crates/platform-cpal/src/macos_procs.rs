@@ -145,7 +145,7 @@ fn string_value(id: u32, a: &Address) -> Option<String> {
 }
 
 /// Core Audio object ID of the device whose UID starts with `uid_prefix`.
-fn device_id(uid_prefix: &str) -> Option<u32> {
+pub fn device_id(uid_prefix: &str) -> Option<u32> {
     u32_list(SYSTEM_OBJECT, &addr(HW_DEVICES, SCOPE_GLOBAL))?
         .into_iter()
         .find(|d| {
@@ -154,9 +154,60 @@ fn device_id(uid_prefix: &str) -> Option<u32> {
         })
 }
 
+/// Full UID of the device whose UID starts with `uid_prefix`.
+pub fn device_uid(uid_prefix: &str) -> Option<String> {
+    u32_list(SYSTEM_OBJECT, &addr(HW_DEVICES, SCOPE_GLOBAL))?
+        .into_iter()
+        .filter_map(|d| string_value(d, &addr(DEVICE_UID, SCOPE_GLOBAL)))
+        .find(|u| u.starts_with(uid_prefix))
+}
+
+/// The UID prefix of the Open Surround device.
+pub const DEVICE_UID_PREFIX: &str = "Open Surround_UID";
+
+/// A tap's stream format: sample rate, channels, and whether each channel
+/// has its own buffer.
+pub fn tap_format(tap: u32) -> Option<(f64, u32, bool)> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct Asbd {
+        rate: f64,
+        format_id: u32,
+        flags: u32,
+        bytes_per_packet: u32,
+        frames_per_packet: u32,
+        bytes_per_frame: u32,
+        channels: u32,
+        bits: u32,
+        reserved: u32,
+    }
+    const TAP_FORMAT: u32 = fourcc(b"tfmt");
+    const NON_INTERLEAVED: u32 = 1 << 5;
+    let mut f = Asbd::default();
+    let mut io = std::mem::size_of::<Asbd>() as u32;
+    // SAFETY: out buffer is one AudioStreamBasicDescription with its size.
+    let st = unsafe {
+        AudioObjectGetPropertyData(
+            tap,
+            &addr(TAP_FORMAT, SCOPE_GLOBAL),
+            0,
+            std::ptr::null(),
+            &mut io,
+            (&mut f as *mut Asbd).cast(),
+        )
+    };
+    (st == 0 && f.channels > 0).then_some((f.rate, f.channels, f.flags & NON_INTERLEAVED != 0))
+}
+
 /// Apps playing to the Open Surround device (UID "Open Surround_UID").
 pub fn playing_apps() -> Vec<PlayingApp> {
-    let Some(ours) = device_id("Open Surround_UID") else {
+    app_processes().into_iter().map(|(_, _, a)| a).collect()
+}
+
+/// Apps playing to the Open Surround device: pid, Core Audio process
+/// object, and the app.
+pub fn app_processes() -> Vec<(u32, u32, PlayingApp)> {
+    let Some(ours) = device_id(DEVICE_UID_PREFIX) else {
         return Vec::new();
     };
     let Some(procs) = u32_list(SYSTEM_OBJECT, &addr(HW_PROCESS_LIST, SCOPE_GLOBAL)) else {
@@ -178,12 +229,12 @@ pub fn playing_apps() -> Vec<PlayingApp> {
         }
         let active = u32_value(p, &addr(PROC_RUNNING_OUTPUT, SCOPE_GLOBAL)).unwrap_or(0) != 0;
         let bundle = string_value(p, &addr(PROC_BUNDLE_ID, SCOPE_GLOBAL)).unwrap_or_default();
-        found.push((pid, bundle, active));
+        found.push((pid, p, bundle, active));
     }
 
     let pids: Vec<sysinfo::Pid> = found
         .iter()
-        .map(|(p, ..)| sysinfo::Pid::from_u32(*p))
+        .map(|(pid, ..)| sysinfo::Pid::from_u32(*pid))
         .collect();
     let mut sys = sysinfo::System::new().ok();
     if let Some(sys) = sys.as_mut() {
@@ -195,14 +246,14 @@ pub fn playing_apps() -> Vec<PlayingApp> {
     }
     found
         .into_iter()
-        .map(|(pid, bundle, active)| {
+        .map(|(pid, object, bundle, active)| {
             let proc = sys
                 .as_ref()
                 .and_then(|s| s.process(sysinfo::Pid::from_u32(pid)));
             let name = proc
                 .map(|p| p.name().to_string_lossy().into_owned())
                 .unwrap_or_else(|| format!("pid {pid}"));
-            PlayingApp {
+            let app = PlayingApp {
                 // The known-apps list matches macOS apps by bundle ID.
                 id: if bundle.is_empty() {
                     name.clone()
@@ -214,7 +265,8 @@ pub fn playing_apps() -> Vec<PlayingApp> {
                     .and_then(|p| p.exe())
                     .map(|p| p.to_string_lossy().into_owned()),
                 active,
-            }
+            };
+            (pid, object, app)
         })
         .collect()
 }

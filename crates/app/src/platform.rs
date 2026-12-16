@@ -109,8 +109,8 @@ pub enum WindowStatus {
 pub struct Windows {
     #[cfg(target_os = "linux")]
     tracker: platform_linux::windows::Tracker,
-    #[cfg(windows)]
-    tracker: platform_cpal::winscreens::Tracker,
+    #[cfg(any(windows, target_os = "macos"))]
+    tracker: platform_cpal::screens::Tracker,
 }
 
 impl std::fmt::Debug for Windows {
@@ -127,13 +127,13 @@ impl Windows {
                 tracker: platform_linux::windows::Tracker::start(),
             }))
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             Some(std::sync::Arc::new(Self {
-                tracker: platform_cpal::winscreens::Tracker::new(),
+                tracker: platform_cpal::screens::Tracker::new(),
             }))
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             None
         }
@@ -152,11 +152,11 @@ impl Windows {
                 T::Failed(e) => WindowStatus::Failed(e),
             }
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             WindowStatus::Tracking
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             WindowStatus::ManualOnly
         }
@@ -179,9 +179,9 @@ impl Windows {
                 })
                 .collect()
         }
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            platform_cpal::winscreens::monitors()
+            platform_cpal::screens::monitors()
                 .into_iter()
                 .map(|m| DetectedScreen {
                     id: m.id,
@@ -194,7 +194,7 @@ impl Windows {
                 })
                 .collect()
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             Vec::new()
         }
@@ -203,11 +203,11 @@ impl Windows {
 
 impl crate::mixer::WindowSource for Windows {
     fn monitor_for(&self, pid: Option<u32>, app_id: &str) -> Option<String> {
-        #[cfg(any(target_os = "linux", windows))]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         {
             self.tracker.monitor_for(pid, app_id)
         }
-        #[cfg(not(any(target_os = "linux", windows)))]
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             let _ = (pid, app_id);
             None
@@ -287,6 +287,43 @@ pub fn mixer_unavailable(settings: &Settings) -> String {
         }
     } else {
         "Per-app mixing isn't available in this mode yet; all apps share the main settings.".into()
+    }
+}
+
+/// macOS: each app playing to the Open Surround device, captured with a
+/// Core Audio process tap.
+#[cfg(target_os = "macos")]
+struct MacStreams {
+    rate: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl crate::mixer::StreamSource for MacStreams {
+    fn streams(&mut self) -> Vec<crate::mixer::SourceStream> {
+        platform_cpal::macos_procs::app_processes()
+            .into_iter()
+            .map(|(pid, object, app)| crate::mixer::SourceStream {
+                key: object,
+                app,
+                pid: Some(pid),
+            })
+            .collect()
+    }
+
+    fn open(
+        &mut self,
+        key: runtime::AppKey,
+        _rate: u32,
+        block: usize,
+    ) -> Result<(crate::mixer::Handle, rtrb::Consumer<f32>), String> {
+        let (tap, ring, rate) = platform_cpal::mactap::TapCapture::start(key, block)?;
+        if rate != self.rate {
+            return Err(format!(
+                "the app plays at {rate} Hz but the Open Surround device runs at {} Hz",
+                self.rate
+            ));
+        }
+        Ok((Box::new(tap), ring))
     }
 }
 
@@ -749,6 +786,9 @@ fn stream_rate(settings: &Settings) -> u32 {
 }
 
 /// Start audio for `settings`.
+// macOS always takes the per-app path; the single-stream code after it
+// stays for Windows.
+#[cfg_attr(target_os = "macos", allow(unreachable_code, unused_variables))]
 pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Running, String> {
     let host_cfg = HostConfig {
         enabled: settings.enabled,
@@ -855,6 +895,49 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
                 channels,
             });
             let mixer = crate::mixer::Mixer::start(ctl, source, settings, rate, block);
+            return Ok(Running {
+                audio: Audio::Mixer(mixer),
+                capture: device,
+                warning,
+            });
+        }
+        // macOS: tap each app's audio to the Open Surround device.
+        #[cfg(target_os = "macos")]
+        {
+            let rate = platform_cpal::capture_rate(&src).unwrap_or(48_000);
+            let (probe, warning) = build_engine(settings, rate);
+            let (block, output_layout, out_channels) = (
+                probe.block_frames(),
+                probe.output_layout(),
+                probe.output_channels(),
+            );
+            drop(probe);
+            let device = src.device_name().to_owned();
+            let backend = platform_cpal::CpalBackend::playback_only(platform_cpal::CpalConfig {
+                capture: src,
+                output: settings.output_device.clone(),
+                sample_rate: rate,
+                block,
+                out_channels,
+            })
+            .map_err(|e| e.to_string())?;
+            let ctl = runtime::MultiHost::spawn(
+                Box::new(backend),
+                runtime::MultiConfig {
+                    sample_rate: rate,
+                    block,
+                    output_mode: settings.global.output_mode,
+                    output_layout,
+                    enabled: settings.enabled,
+                },
+            );
+            let mixer = crate::mixer::Mixer::start(
+                ctl,
+                Box::new(MacStreams { rate }),
+                settings,
+                rate,
+                block,
+            );
             return Ok(Running {
                 audio: Audio::Mixer(mixer),
                 capture: device,

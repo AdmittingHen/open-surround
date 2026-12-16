@@ -13,13 +13,19 @@
 
 pub mod cables;
 #[cfg(target_os = "macos")]
-mod macos_procs;
+pub mod macos_procs;
+#[cfg(target_os = "macos")]
+mod macscreens;
+#[cfg(target_os = "macos")]
+pub mod mactap;
 #[cfg(windows)]
 pub mod procloop;
 pub mod scream;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod screens;
 pub mod sessions;
 #[cfg(windows)]
-pub mod winscreens;
+mod winscreens;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

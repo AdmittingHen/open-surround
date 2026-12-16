@@ -52,7 +52,7 @@ mod imp {
             .get_audiosessionenumerator()
             .map_err(err)?;
 
-        let mut found = Vec::new();
+        let mut found: Vec<(u32, String, bool)> = Vec::new();
         for s in &sessions {
             let Ok(s) = s else { continue };
             let Ok(pid) = s.get_process_id() else {
