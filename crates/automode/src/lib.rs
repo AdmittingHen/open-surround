@@ -5,6 +5,8 @@
 //! Inputs come from the platform backends (Windows audio sessions, macOS
 //! Core Audio process objects, PulseAudio/PipeWire stream properties).
 
+pub mod screens;
+
 use eq::PresetKind;
 use serde::{Deserialize, Serialize};
 

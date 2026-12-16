@@ -109,6 +109,8 @@ pub enum WindowStatus {
 pub struct Windows {
     #[cfg(target_os = "linux")]
     tracker: platform_linux::windows::Tracker,
+    #[cfg(windows)]
+    tracker: platform_cpal::winscreens::Tracker,
 }
 
 impl std::fmt::Debug for Windows {
@@ -125,7 +127,13 @@ impl Windows {
                 tracker: platform_linux::windows::Tracker::start(),
             }))
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            Some(std::sync::Arc::new(Self {
+                tracker: platform_cpal::winscreens::Tracker::new(),
+            }))
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             None
         }
@@ -144,7 +152,11 @@ impl Windows {
                 T::Failed(e) => WindowStatus::Failed(e),
             }
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            WindowStatus::Tracking
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             WindowStatus::ManualOnly
         }
@@ -167,7 +179,22 @@ impl Windows {
                 })
                 .collect()
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            platform_cpal::winscreens::monitors()
+                .into_iter()
+                .map(|m| DetectedScreen {
+                    id: m.id,
+                    name: m.name,
+                    x: m.x as f32,
+                    y: m.y as f32,
+                    width: m.width as f32,
+                    height: m.height as f32,
+                    primary: m.primary,
+                })
+                .collect()
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             Vec::new()
         }
@@ -176,11 +203,11 @@ impl Windows {
 
 impl crate::mixer::WindowSource for Windows {
     fn monitor_for(&self, pid: Option<u32>, app_id: &str) -> Option<String> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.tracker.monitor_for(pid, app_id)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (pid, app_id);
             None
@@ -243,17 +270,57 @@ fn overlaps(ms: &[presets::mix::MonitorPos], d: &DetectedScreen) -> bool {
 
 /// Why the per-app mixer (and monitor placement) is off in this mode.
 pub fn mixer_unavailable(settings: &Settings) -> String {
-    if cfg!(windows) && settings.windows_mode == presets::WindowsMode::Direct {
-        "Direct mode processes the output device as a whole, so the per-app mixer and \
-         screen placement are off. Switch to Standard or Advanced mode on the Device \
-         screen to use them."
-            .into()
-    } else if cfg!(windows) && settings.windows_mode == presets::WindowsMode::AdvancedScream {
-        "The Scream driver sends one mixed stream, so the per-app mixer and screen \
-         placement are off. Use Standard or the Open Surround driver to use them."
-            .into()
+    if cfg!(windows) {
+        match settings.windows_mode {
+            presets::WindowsMode::Direct => {
+                "Direct mode processes the output device as a whole, so \
+                the per-app mixer and screen placement are off. Switch to Standard or Advanced \
+                mode on the Device screen to use them."
+                    .into()
+            }
+            presets::WindowsMode::AdvancedScream => "The Scream driver sends one mixed stream, so \
+                the per-app mixer and screen placement are off. Use Standard mode or the Open \
+                Surround driver to use them."
+                .into(),
+            _ => "The per-app mixer and screen placement need Windows 10 version 2004 or newer."
+                .into(),
+        }
     } else {
         "Per-app mixing isn't available in this mode yet; all apps share the main settings.".into()
+    }
+}
+
+/// Windows: each app with an audio session on the device apps play to,
+/// captured on its own (process loopback).
+#[cfg(windows)]
+struct WinStreams {
+    device: String,
+    channels: usize,
+}
+
+#[cfg(windows)]
+impl crate::mixer::StreamSource for WinStreams {
+    fn streams(&mut self) -> Vec<crate::mixer::SourceStream> {
+        platform_cpal::sessions::app_sessions(&self.device)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(pid, app)| crate::mixer::SourceStream {
+                key: pid,
+                app,
+                pid: Some(pid),
+            })
+            .collect()
+    }
+
+    fn open(
+        &mut self,
+        key: runtime::AppKey,
+        rate: u32,
+        block: usize,
+    ) -> Result<(crate::mixer::Handle, rtrb::Consumer<f32>), String> {
+        let (cap, ring) =
+            platform_cpal::procloop::ProcessCapture::start(key, rate, block, self.channels)?;
+        Ok((Box::new(cap), ring))
     }
 }
 
@@ -749,6 +816,51 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             });
         }
         let src = capture_source(settings)?;
+        // Windows 10 2004+: capture each app on its own (per-app mixer,
+        // profiles and screen placement).
+        #[cfg(windows)]
+        if settings.windows_mode != presets::WindowsMode::AdvancedScream
+            && platform_cpal::procloop::supported()
+        {
+            let device = src.device_name().to_owned();
+            let rate = platform_cpal::output_rate(&device).unwrap_or(48_000);
+            let channels = platform_cpal::capture_channels(&src).map_or(2, usize::from);
+            let (probe, warning) = build_engine(settings, rate);
+            let (block, output_layout, out_channels) = (
+                probe.block_frames(),
+                probe.output_layout(),
+                probe.output_channels(),
+            );
+            drop(probe);
+            let backend = platform_cpal::CpalBackend::playback_only(platform_cpal::CpalConfig {
+                capture: src,
+                output: settings.output_device.clone(),
+                sample_rate: rate,
+                block,
+                out_channels,
+            })
+            .map_err(|e| e.to_string())?;
+            let ctl = runtime::MultiHost::spawn(
+                Box::new(backend),
+                runtime::MultiConfig {
+                    sample_rate: rate,
+                    block,
+                    output_mode: settings.global.output_mode,
+                    output_layout,
+                    enabled: settings.enabled,
+                },
+            );
+            let source = Box::new(WinStreams {
+                device: device.clone(),
+                channels,
+            });
+            let mixer = crate::mixer::Mixer::start(ctl, source, settings, rate, block);
+            return Ok(Running {
+                audio: Audio::Mixer(mixer),
+                capture: device,
+                warning,
+            });
+        }
         // The engine runs at the capture side's rate; the output stream
         // converts if the real device differs.
         let rate = platform_cpal::capture_rate(&src).unwrap_or(48_000);

@@ -866,8 +866,11 @@ fn screens(app: &App) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(320);
 
-    let mut body = column![
-        title("Screens"),
+    let mut body = column![title("Screens")].spacing(14);
+    if let Some(note) = &app.mixer_note {
+        body = body.push(section("Not available in this mode", text(note.as_str())));
+    }
+    let body = body.push(column![
         text(status).size(13),
         toggler(l.enabled)
             .label("Play apps from their screen")
@@ -878,7 +881,8 @@ fn screens(app: &App) -> Element<'_, Message> {
         text("Drag screens to match where they sit around you. Apps on the straight-ahead screen, and apps with no window, keep full surround.")
             .size(12),
     ]
-    .spacing(14);
+    .spacing(14));
+    let mut body = body;
 
     let selected = app
         .monitor_selected

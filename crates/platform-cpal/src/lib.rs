@@ -14,8 +14,12 @@
 pub mod cables;
 #[cfg(target_os = "macos")]
 mod macos_procs;
+#[cfg(windows)]
+pub mod procloop;
 pub mod scream;
 pub mod sessions;
+#[cfg(windows)]
+pub mod winscreens;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -126,6 +130,19 @@ pub struct CpalConfig {
 /// device's current rate (Windows can't change a loopback rate; on macOS
 /// the Open Surround device follows what apps play).
 pub fn capture_rate(src: &CaptureSource) -> Option<u32> {
+    capture_rate_impl(src)
+}
+
+/// Current rate of a playback device (per-app mixing runs at the rate of
+/// the device apps play to).
+pub fn output_rate(name: &str) -> Option<u32> {
+    find_device(name, true)?
+        .default_output_config()
+        .ok()
+        .map(|c| c.sample_rate())
+}
+
+fn capture_rate_impl(src: &CaptureSource) -> Option<u32> {
     if let CaptureSource::Scream(port) = src {
         return scream::probe(*port, Duration::from_millis(1500)).map(|f| f.sample_rate);
     }
@@ -201,6 +218,10 @@ pub struct CpalBackend {
     in_reads: usize,
     last_activity: u64,
     last_activity_at: Instant,
+    /// No capture stream: apps are captured one by one elsewhere
+    /// (per-app mixing); `cfg.capture` only names the device to avoid
+    /// playing to.
+    playback_only: bool,
 }
 
 struct ScreamRx {
@@ -228,7 +249,18 @@ impl std::fmt::Debug for CpalBackend {
 
 impl CpalBackend {
     pub fn open(cfg: CpalConfig) -> Result<Self, BackendError> {
+        Self::open_with(cfg, false)
+    }
+
+    /// Playback only (per-app mixing): `cfg.capture` is the device apps play
+    /// to, never used as the output.
+    pub fn playback_only(cfg: CpalConfig) -> Result<Self, BackendError> {
+        Self::open_with(cfg, true)
+    }
+
+    fn open_with(cfg: CpalConfig, playback_only: bool) -> Result<Self, BackendError> {
         let mut me = Self {
+            playback_only,
             cfg,
             shared: Arc::new(Shared::default()),
             input: None,
@@ -319,6 +351,7 @@ impl CpalBackend {
         // Capture side: a device stream, or the Scream network receiver.
         let mut device_input = None;
         match &self.cfg.capture {
+            _ if self.playback_only => {}
             CaptureSource::Scream(port) => {
                 let state = Arc::new(scream::ReceiverState::default());
                 let thread = scream::spawn(*port, rate, in_prod, state.clone())
@@ -558,6 +591,10 @@ impl Backend for CpalBackend {
 
     fn read(&mut self, buf: &mut [f32]) -> Result<(), BackendError> {
         self.check()?;
+        if self.playback_only {
+            buf.fill(0.0);
+            return Ok(());
+        }
         if self
             .scream
             .as_ref()

@@ -9,7 +9,7 @@ use automode::PlayingApp;
 pub fn playing_apps(device_name: &str) -> Result<Vec<PlayingApp>, String> {
     #[cfg(windows)]
     {
-        imp::playing_apps(device_name)
+        imp::app_sessions(device_name).map(|v| v.into_iter().map(|(_, a)| a).collect())
     }
     #[cfg(target_os = "macos")]
     {
@@ -23,13 +23,20 @@ pub fn playing_apps(device_name: &str) -> Result<Vec<PlayingApp>, String> {
     }
 }
 
+/// Windows: each app's audio session on `device_name`, with its process
+/// id (one entry per process).
+#[cfg(windows)]
+pub fn app_sessions(device_name: &str) -> Result<Vec<(u32, PlayingApp)>, String> {
+    imp::app_sessions(device_name)
+}
+
 #[cfg(windows)]
 mod imp {
     use automode::PlayingApp;
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     use wasapi::{DeviceEnumerator, Direction, SessionState};
 
-    pub fn playing_apps(device_name: &str) -> Result<Vec<PlayingApp>, String> {
+    pub fn app_sessions(device_name: &str) -> Result<Vec<(u32, PlayingApp)>, String> {
         // COM for this (worker) thread; harmless if already initialised.
         let _ = wasapi::initialize_mta();
         let err = |e: wasapi::WasapiError| e.to_string();
@@ -60,7 +67,12 @@ mod imp {
                 continue;
             }
             let display = s.get_display_name().unwrap_or_default();
-            found.push((pid, display, state == SessionState::Active));
+            let active = state == SessionState::Active;
+            // One entry per process (an app can hold several sessions).
+            match found.iter_mut().find(|(p, ..)| *p == pid) {
+                Some(f) => f.2 |= active,
+                None => found.push((pid, display, active)),
+            }
         }
 
         let pids: Vec<Pid> = found.iter().map(|(p, ..)| Pid::from_u32(*p)).collect();
@@ -82,16 +94,19 @@ mod imp {
                 let path = proc
                     .and_then(|p| p.exe())
                     .map(|p| p.to_string_lossy().into_owned());
-                PlayingApp {
-                    display_name: if display.is_empty() || display.starts_with('@') {
-                        id.trim_end_matches(".exe").to_owned()
-                    } else {
-                        display
+                (
+                    pid,
+                    PlayingApp {
+                        display_name: if display.is_empty() || display.starts_with('@') {
+                            id.trim_end_matches(".exe").to_owned()
+                        } else {
+                            display
+                        },
+                        id,
+                        path,
+                        active,
                     },
-                    id,
-                    path,
-                    active,
-                }
+                )
             })
             .collect())
     }

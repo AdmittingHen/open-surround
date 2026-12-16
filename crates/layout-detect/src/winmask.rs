@@ -62,6 +62,14 @@ pub fn default_slots(channels: usize) -> Vec<usize> {
     }
 }
 
+/// The standard mask for a channel count (stereo, quad, 5.1, 7.1, 7.1.4…).
+pub fn mask_for(channels: usize) -> u32 {
+    default_slots(channels)
+        .into_iter()
+        .map(|slot| 1u32 << bit_for(Channel::ALL[slot]))
+        .fold(0, |m, b| m | b)
+}
+
 /// For each interleaved device channel, where it goes in our order.
 pub fn input_routes(mask: u32, channels: usize) -> Vec<Vec<(usize, f32)>> {
     let bits: Vec<u32> = (0..18).filter(|b| mask & (1 << b) != 0).collect();
@@ -102,6 +110,19 @@ pub fn channels_of(mask: u32, channels: usize) -> Vec<Channel> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn standard_masks_round_trip() {
+        assert_eq!(mask_for(2), 0x3);
+        assert_eq!(mask_for(6), 0x3f, "5.1 (back)");
+        assert_eq!(mask_for(8), 0x63f, "7.1 surround");
+        for n in [2, 6, 8, 12] {
+            let routes = input_routes(mask_for(n), n);
+            for (i, r) in routes.iter().enumerate() {
+                assert_eq!(r, &vec![(default_slots(n)[i], 1.0)], "{n} ch, channel {i}");
+            }
+        }
+    }
+
     use super::*;
 
     const STEREO: u32 = 0x3;
