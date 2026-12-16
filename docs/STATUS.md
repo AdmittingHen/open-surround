@@ -13,6 +13,7 @@
 | M6b — Windows Direct (APO) | ✅ Built, CI-tested in-process | COM APO (endpoint effect) wrapping the engine; settings handed over via `%ProgramData%\OpenSurround\direct.json`; per-device on/off with backup and restore of the device's own effects; tested on Windows CI by driving the COM interfaces and a real attach/detach. Needs a listening test on real hardware |
 | M6c — Windows Advanced | ✅ Built | Scream receiver (UDP, up to 7.1); "Open Surround (Advanced)" 12-channel test-signed driver (Virtual Audio Driver fork built and signed in CI), installed by the app (SetupAPI root device + pnputil), removed on uninstall. Loading it needs test signing, which CI can't enable, so it needs a run on real hardware |
 | M7 — Installers & releases | ✅ Built | Windows NSIS .exe + .msi + portable zip; macOS .pkg + .dmg; Linux .deb, .rpm, AppImage, Flatpak (with its own pactl), tarball, Arch PKGBUILD; every package is installed, checked and removed on a clean CI runner; pushing a `v*` tag publishes a GitHub release with all of them |
+| M9 — Per-app mixer, profiles, screen placement | ✅ Linux done; Windows/macOS built | **Mixer** screen: every app that played since launch, volume 0–100 % (remembered per app), its profile (Auto = Auto mode's category profile), pass-through, and where it sounds from. **Profiles** screen: named sets of surround sliders, an EQ slot and a dynamic preset; Music/Game/Movie mapping for Auto mode; the Surround screen edits the main settings or a profile. **Screens** screen: monitors on a canvas you drag; apps on side screens sound from there (their stereo, narrowed to the screen); the straight-ahead screen and windowless apps keep full surround. Linux: each stream captured on its own (`parec --monitor-stream`), live CI tests for mixing, volume and placement (a side-screen app measured 30× louder on its side). Window tracking: KDE Plasma 6 (KWin script) and GNOME 45+ (Shell extension; needs one log-out after install), tested in fake desktops over a real D-Bus; X11 is manual. Windows 10 2004+: process loopback per app (Standard and Advanced driver modes; Direct and Scream show a note), Win32 window/monitor tracking. macOS: Core Audio process taps + Core Graphics windows |
 | M8 — Tuning | ⏳ | |
 
 ## How to publish a release
@@ -23,7 +24,9 @@ Push a version tag, e.g. `git tag v0.1.0 && git push origin v0.1.0`. The Install
 - Windows Standard: a run with VB-Cable installed to confirm loopback capture end to end.
 - Windows Direct: turning it on for real headphones/speakers (CI only drives the APO in-process).
 - Windows Advanced: the test-signed driver needs test signing on, which CI can't enable.
-- macOS: first launch of the unsigned app (right-click → Open) and the microphone permission prompt.
+- macOS: first launch of the unsigned app (right-click → Open), the microphone permission prompt, and the "System Audio Recording" permission the per-app mixer asks for.
+- Per-app mixer on Windows and macOS: CI compiles the capture code but has no audio devices or permission to run it. Process loopback may deliver stereo only for some apps; the app then asks for stereo.
+- Screen placement on real KDE / GNOME sessions (CI runs the KWin script and the GNOME extension against fake desktops).
 
 ## Known gaps (tracked)
 - HRTF: the built-in analytic head model is the default until a measured set (SADIE II) is license-checked and bundled; users can load their own `.sofa` files.

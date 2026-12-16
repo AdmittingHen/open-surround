@@ -1,6 +1,6 @@
 # Open Surround
 
-Open-source, cross-platform (Windows, macOS, Linux) spatial audio in Rust: an "Atmos-like" virtual surround soundscape for headphones and speakers, with layout-aware processing for stereo up to 7.1.4, unlimited parametric EQ, Music / Game / Movie dynamic EQ and an Auto mode.
+Open-source, cross-platform (Windows, macOS, Linux) spatial audio in Rust: an "Atmos-like" virtual surround soundscape for headphones and speakers, with layout-aware processing for stereo up to 7.1.4, unlimited parametric EQ, Music / Game / Movie dynamic EQ and an Auto mode, a per-app mixer with named profiles, and screen placement (apps on a side monitor sound from that side).
 
 > **Status: pre-release.** Live audio works on Linux (PulseAudio / PipeWire), Windows (Standard, Direct and Advanced modes) and macOS (Open Surround driver). Installers for all three are built by CI. See [`docs/STATUS.md`](docs/STATUS.md) for progress and [`docs/PLAN.md`](docs/PLAN.md) for the full specification.
 
