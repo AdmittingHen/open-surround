@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use open_surround::platform;
 use presets::Settings;
-use presets::mix::AppMix;
+use presets::mix::{AppMix, MonitorChoice, MonitorPos};
 
 const OUT: &str = "os_app_out";
 
@@ -30,6 +30,28 @@ fn app(name: &str) -> Child {
         .process_group(0)
         .spawn()
         .expect("paplay")
+}
+
+/// Mean square of the left and right channels.
+fn lr_energy(secs: f32) -> (f64, f64) {
+    let rec = Command::new("sh")
+        .args([
+            "-c",
+            &format!("timeout {secs} parec --device={OUT}.monitor --raw --format=s16le --channels=2 --rate=48000"),
+        ])
+        .output()
+        .expect("parec");
+    let s: Vec<f64> = rec
+        .stdout
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f64::from(i16::from_le_bytes(*b)))
+        .collect();
+    let n = (s.len() / 2).max(1) as f64;
+    let l = s.iter().step_by(2).map(|v| v * v).sum::<f64>() / n;
+    let r = s.iter().skip(1).step_by(2).map(|v| v * v).sum::<f64>() / n;
+    (l, r)
 }
 
 fn out_energy(secs: f32) -> f64 {
@@ -85,6 +107,38 @@ fn an_app_shows_up_in_the_mixer_and_follows_its_volume() {
     let loud = out_energy(1.0);
     assert!(loud > 1e5, "app reaches the real output: {loud}");
     assert!(mixer.rows()[0].peak > 0.0, "app metered");
+
+    // Put the app on a screen to the right: it sounds from the right.
+    let pos = |id: &str, x: f32| MonitorPos {
+        id: id.into(),
+        name: id.into(),
+        x,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+    };
+    settings.monitors.monitors = vec![pos("front", 0.0), pos("right", 1920.0)];
+    settings.monitors.front = Some("front".into());
+    settings.app_mix.insert(
+        row.id.clone(),
+        AppMix {
+            monitor: MonitorChoice::Monitor("right".into()),
+            ..AppMix::default()
+        },
+    );
+    mixer.apply(&settings);
+    let start = Instant::now();
+    while mixer.rows()[0].screen.as_deref() != Some("right") {
+        assert!(start.elapsed() < Duration::from_secs(3), "never placed");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(800));
+    let (l, r) = lr_energy(1.0);
+    assert!(
+        r > 2.0 * l,
+        "right screen sounds from the right: L {l:.3e} R {r:.3e}"
+    );
+    eprintln!("placed right: L {l:.3e} R {r:.3e}");
 
     settings.app_mix.insert(
         row.id.clone(),
