@@ -5,6 +5,7 @@
 //! Runs only with `OPENSURROUND_LIVE_PULSE=1`.
 #![cfg(target_os = "linux")]
 
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -33,6 +34,7 @@ fn app(name: &str) -> Child {
             &format!("head -c 20000000 /dev/urandom | paplay --device=opensurround --client-name={name} --volume=32768 --raw --format=s16le --rate=48000 --channels=2"),
         ])
         .stdout(Stdio::null())
+        .process_group(0)
         .spawn()
         .expect("paplay")
 }
@@ -159,7 +161,10 @@ fn two_apps_are_captured_and_mixed_separately() {
     eprintln!("multi live: both {both:.0}, one {one:.0}, none {none:.3}");
 
     for c in [&mut a, &mut b] {
-        let _ = c.kill();
+        // The whole pipeline (sh, head, paplay) is one process group.
+        let _ = Command::new("kill")
+            .args(["--", &format!("-{}", c.id())])
+            .status();
         let _ = c.wait();
     }
     drop(captures);

@@ -91,6 +91,20 @@ fn an_app_shows_up_in_the_mixer_and_follows_its_volume() {
     let running = platform::start(&settings, None).expect("start audio");
     let mixer = running.mixer().expect("Linux runs the per-app mixer");
 
+    // Nothing else may be playing to Open Surround (all test players are
+    // paplay, so they would share one mixer row).
+    let sink = platform_linux::VirtualSink::ensure(48_000).expect("sink");
+    let start = Instant::now();
+    while !platform_linux::app_streams(sink.index)
+        .expect("streams")
+        .is_empty()
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "stray streams playing"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let mut player = app("os-mixer-app");
     let start = Instant::now();
     let row = loop {
