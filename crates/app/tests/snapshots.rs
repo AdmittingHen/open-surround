@@ -11,7 +11,10 @@ use eq::{Band, BandType, ParametricEq};
 use iced::{Settings as IcedSettings, Size, Theme};
 use iced_test::Simulator;
 use layout_detect::{Channel, ChannelSet, Layout};
+use open_surround::fields::GlobalField;
+use open_surround::mixer::MixerRow;
 use open_surround::{App, Message, Screen};
+use presets::mix::ProfileChoice;
 use presets::{NamedEq, PresetData, PresetFile, Settings};
 use runtime::StatusSnapshot;
 
@@ -112,7 +115,86 @@ fn rich_app() -> App {
         },
     ];
     let _ = app.update(Message::AppsPolled(playing));
+    app.mixer_rows = vec![
+        MixerRow {
+            id: if cfg!(windows) { "cs2.exe" } else { "cs2" }.into(),
+            name: "Counter-Strike 2".into(),
+            playing: true,
+            peak: 0.5,
+            layout: Some(Layout::Surround71),
+            profile: "Game".into(),
+        },
+        MixerRow {
+            id: "spotify".into(),
+            name: "Spotify".into(),
+            playing: false,
+            peak: 0.0,
+            layout: None,
+            profile: "Music".into(),
+        },
+    ];
+    let _ = app.update(Message::MixVolume("spotify".into(), 0.4));
+    let _ = app.update(Message::MixPassthrough("spotify".into(), true));
     app
+}
+
+#[test]
+fn mixer_and_profiles_update_settings() {
+    let mut app = rich_app();
+    let mix = app.settings.app_mix("spotify");
+    assert!((mix.volume - 0.4).abs() < 1e-6 && mix.passthrough);
+    let _ = app.update(Message::MixVolume("spotify".into(), 3.0));
+    assert!(
+        (app.settings.app_mix("spotify").volume - 1.0).abs() < 1e-6,
+        "no boost"
+    );
+
+    // New profile, renamed; references follow the rename.
+    let _ = app.update(Message::ProfileNew);
+    assert_eq!(app.settings.profiles.len(), 4);
+    assert_eq!(app.profile_selected, 3);
+    let _ = app.update(Message::MixProfile(
+        "spotify".into(),
+        ProfileChoice::Named("New profile".into()),
+    ));
+    let _ = app.update(Message::CategoryProfile(
+        automode::Category::Music,
+        "New profile".into(),
+    ));
+    let _ = app.update(Message::ProfileRenameInput("Late night".into()));
+    let _ = app.update(Message::ProfileRename);
+    assert_eq!(app.settings.profiles[3].name, "Late night");
+    assert_eq!(
+        app.settings.app_mix("spotify").profile,
+        ProfileChoice::Named("Late night".into())
+    );
+    assert_eq!(app.settings.category_profiles.music, "Late night");
+    // Renaming to a taken name keeps names unique.
+    let _ = app.update(Message::ProfileRenameInput("Game".into()));
+    let _ = app.update(Message::ProfileRename);
+    assert_eq!(app.settings.profiles[3].name, "Game 2");
+
+    // Editing a profile's sliders leaves the main settings alone.
+    let main = app.settings.global;
+    let _ = app.update(Message::ProfileEditSliders);
+    assert_eq!(app.screen, Screen::Surround);
+    assert_eq!(app.editing.as_deref(), Some("Game 2"));
+    let _ = app.update(Message::Global(GlobalField::RoomMix, 0.9));
+    assert_eq!(app.settings.global, main);
+    assert!((app.settings.profiles[3].global.room_mix - 0.9).abs() < 1e-6);
+    capture(&app, "screen-surround-editing-profile");
+
+    let _ = app.update(Message::ProfileDelete);
+    assert_eq!(app.settings.profiles.len(), 3);
+    assert_eq!(app.editing, None);
+}
+
+#[test]
+fn mixer_note_when_unavailable() {
+    let mut app = rich_app();
+    app.screen = Screen::Mixer;
+    app.mixer_note = Some(open_surround::platform::mixer_unavailable(&app.settings));
+    capture(&app, "screen-mixer-unavailable");
 }
 
 #[test]

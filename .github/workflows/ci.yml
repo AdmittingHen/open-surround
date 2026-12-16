@@ -103,6 +103,10 @@ jobs:
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p platform-linux --test live_multi -- --nocapture
+      - name: App mixer end to end (app appears, plays, follows its volume)
+        env:
+          OPENSURROUND_LIVE_PULSE: "1"
+        run: cargo test -p open-surround --test live_mixer -- --nocapture
       - name: Round trip through the cpal stream pair (Windows/macOS code path, via ALSA)
         env:
           OPENSURROUND_LIVE_CPAL: "1"

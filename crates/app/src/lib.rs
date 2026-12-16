@@ -19,6 +19,7 @@ use automode::{AppOverride, Category, Decision, Fallback, KnownApps, Os, Playing
 use eq::{Band, BandType, DynamicBand, DynamicDirection, DynamicPreset, PresetKind};
 use iced::{Element, Subscription, Task, Theme, window};
 use layout_detect::Layout;
+use presets::mix::{MAIN_PROFILE, MonitorChoice, Profile, ProfileChoice};
 use presets::{HrtfSetting, NamedEq, PresetData, PresetFile, Settings, Store};
 use renderers::{GlobalParams, LatencyMode, LayoutField, LayoutParams, OutputMode};
 use runtime::StatusSnapshot;
@@ -38,17 +39,21 @@ pub enum Screen {
     Surround,
     Eq,
     Dynamic,
+    Mixer,
+    Profiles,
     AutoMode,
     Device,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 7] = [
+    pub const ALL: [Screen; 9] = [
         Screen::Home,
+        Screen::Mixer,
         Screen::Surround,
         Screen::Eq,
         Screen::Dynamic,
+        Screen::Profiles,
         Screen::AutoMode,
         Screen::Device,
         Screen::Settings,
@@ -60,6 +65,8 @@ impl Screen {
             Screen::Surround => "Surround",
             Screen::Eq => "EQ",
             Screen::Dynamic => "Dynamic presets",
+            Screen::Mixer => "Mixer",
+            Screen::Profiles => "Profiles",
             Screen::AutoMode => "Auto mode",
             Screen::Device => "Device",
             Screen::Settings => "Settings",
@@ -120,6 +127,24 @@ pub enum Message {
     FollowDetected(bool),
     LayoutValue(LayoutField, f32),
     ResetLayout,
+    /// Surround screen: edit the main settings (`None`) or a profile.
+    EditTarget(Option<String>),
+    // Mixer (keyed by app id)
+    MixVolume(String, f32),
+    MixProfile(String, ProfileChoice),
+    MixPassthrough(String, bool),
+    MixMonitor(String, MonitorChoice),
+    // Profiles
+    ProfileSelect(usize),
+    ProfileNew,
+    ProfileDuplicate,
+    ProfileDelete,
+    ProfileRenameInput(String),
+    ProfileRename,
+    ProfileEq(Option<usize>),
+    ProfileDynamic(Option<PresetKind>),
+    ProfileEditSliders,
+    CategoryProfile(Category, String),
     // EQ
     EqSelect(usize),
     EqActive(Option<usize>),
@@ -217,6 +242,14 @@ pub struct App {
     pub eq_selected: usize,
     pub rename_buffer: String,
     pub dyn_tab: PresetKind,
+    /// Profile the Surround screen edits (`None` = main settings).
+    pub editing: Option<String>,
+    pub profile_selected: usize,
+    pub profile_name_buffer: String,
+    /// Apps that played through Open Surround since launch.
+    pub mixer_rows: Vec<mixer::MixerRow>,
+    /// Why per-app mixing is unavailable in the current mode, if it is.
+    pub mixer_note: Option<String>,
     pub override_input: String,
     pub notice: Option<Notice>,
     /// The upmix setting was written but needs a sound-server restart.
@@ -253,6 +286,11 @@ impl App {
     /// An app with no audio, store, tray or window — for tests and previews.
     pub fn preview(settings: Settings, status: StatusSnapshot) -> Self {
         let settings = settings.sanitized();
+        let first_profile = settings
+            .profiles
+            .first()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
         Self {
             screen: Screen::Home,
             applied: settings.clone(),
@@ -289,6 +327,11 @@ impl App {
             follow_detected: true,
             eq_selected: 0,
             dyn_tab: PresetKind::Music,
+            editing: None,
+            profile_selected: 0,
+            profile_name_buffer: first_profile,
+            mixer_rows: Vec::new(),
+            mixer_note: None,
             override_input: String::new(),
             notice: None,
             restart_pending: false,
@@ -386,6 +429,10 @@ impl App {
                         text: w.clone(),
                     });
                 }
+                self.mixer_note = r
+                    .mixer()
+                    .is_none()
+                    .then(|| platform::mixer_unavailable(&self.settings));
                 self.running = Some(r);
                 self.applied = self.settings.clone();
             }
@@ -429,6 +476,116 @@ impl App {
         } else {
             self.surround_tab
         }
+    }
+
+    fn editing_profile_mut(&mut self) -> Option<&mut Profile> {
+        let name = self.editing.clone()?;
+        self.settings.profiles.iter_mut().find(|p| p.name == name)
+    }
+
+    /// The profile the Surround screen edits, if not the main settings.
+    pub fn editing_profile(&self) -> Option<&Profile> {
+        self.editing
+            .as_deref()
+            .and_then(|n| self.settings.profile(n))
+    }
+
+    /// Global sliders as the Surround screen shows them.
+    pub fn edit_global(&self) -> GlobalParams {
+        match self.editing_profile() {
+            Some(p) => {
+                let mut g = p.global;
+                g.output_mode = self.settings.global.output_mode;
+                g
+            }
+            None => self.settings.global,
+        }
+    }
+
+    pub fn edit_layout_params(&self, l: Layout) -> LayoutParams {
+        match self.editing_profile() {
+            Some(p) => p
+                .layouts
+                .get(l.name())
+                .copied()
+                .unwrap_or_else(|| LayoutParams::default_for(l)),
+            None => self.settings.layout_params(l),
+        }
+    }
+
+    fn edit_layouts(&mut self) -> &mut std::collections::BTreeMap<String, LayoutParams> {
+        let name = self.editing.clone();
+        match name.and_then(|n| self.settings.profiles.iter().position(|p| p.name == n)) {
+            Some(i) => &mut self.settings.profiles[i].layouts,
+            None => &mut self.settings.layouts,
+        }
+    }
+
+    fn edit_mix(&mut self, app: &str, f: impl FnOnce(&mut presets::mix::AppMix)) {
+        let mut m = self.settings.app_mix(app);
+        f(&mut m);
+        self.settings.app_mix.insert(app.to_owned(), m.clamped());
+        self.changed();
+    }
+
+    fn unique_profile_name(&self, base: &str) -> String {
+        let base = base.trim();
+        let base = if base.is_empty() || base == MAIN_PROFILE {
+            "Profile"
+        } else {
+            base
+        };
+        if self.settings.profile(base).is_none() {
+            return base.to_owned();
+        }
+        (2..)
+            .map(|i| format!("{base} {i}"))
+            .find(|n| self.settings.profile(n).is_none())
+            .unwrap_or_else(|| base.to_owned())
+    }
+
+    fn add_profile(&mut self, p: Profile) {
+        self.settings.profiles.push(p);
+        self.changed();
+        let i = self.settings.profiles.len() - 1;
+        let _ = self.update(Message::ProfileSelect(i));
+    }
+
+    fn rename_profile(&mut self) {
+        let Some(old) = self
+            .settings
+            .profiles
+            .get(self.profile_selected)
+            .map(|p| p.name.clone())
+        else {
+            return;
+        };
+        let wanted = self.profile_name_buffer.trim().to_owned();
+        if wanted == old || wanted.is_empty() {
+            self.profile_name_buffer = old;
+            return;
+        }
+        let new = self.unique_profile_name(&wanted);
+        self.settings.profiles[self.profile_selected]
+            .name
+            .clone_from(&new);
+        // Keep everything that pointed at the old name.
+        for m in self.settings.app_mix.values_mut() {
+            if m.profile == ProfileChoice::Named(old.clone()) {
+                m.profile = ProfileChoice::Named(new.clone());
+            }
+        }
+        let cp = &mut self.settings.category_profiles;
+        for n in [&mut cp.music, &mut cp.game, &mut cp.movie] {
+            if *n == old {
+                n.clone_from(&new);
+            }
+        }
+        if self.editing.as_deref() == Some(old.as_str()) {
+            self.editing = Some(new.clone());
+        }
+        self.profile_name_buffer = new;
+        self.changed();
     }
 
     fn changed(&mut self) {
@@ -564,7 +721,81 @@ impl App {
                 }
             }
             Message::Global(f, v) => {
-                f.set(&mut self.settings.global, v);
+                if let Some(p) = self.editing_profile_mut() {
+                    f.set(&mut p.global, v);
+                } else {
+                    f.set(&mut self.settings.global, v);
+                }
+                self.changed();
+            }
+            Message::EditTarget(t) => {
+                self.editing = t.filter(|n| self.settings.profile(n).is_some());
+            }
+            Message::MixVolume(id, v) => {
+                self.edit_mix(&id, |m| m.volume = v.clamp(0.0, 1.0));
+            }
+            Message::MixProfile(id, c) => self.edit_mix(&id, |m| m.profile = c),
+            Message::MixPassthrough(id, on) => self.edit_mix(&id, |m| m.passthrough = on),
+            Message::MixMonitor(id, c) => self.edit_mix(&id, |m| m.monitor = c),
+            Message::ProfileSelect(i) => {
+                self.profile_selected = i.min(self.settings.profiles.len().saturating_sub(1));
+                self.profile_name_buffer = self
+                    .settings
+                    .profiles
+                    .get(self.profile_selected)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_default();
+            }
+            Message::ProfileNew => {
+                let name = self.unique_profile_name("New profile");
+                let p = Profile::from_main(&self.settings, &name, self.settings.manual_preset);
+                self.add_profile(p);
+            }
+            Message::ProfileDuplicate => {
+                if let Some(mut p) = self.settings.profiles.get(self.profile_selected).cloned() {
+                    p.name = self.unique_profile_name(&format!("{} copy", p.name));
+                    self.add_profile(p);
+                }
+            }
+            Message::ProfileDelete => {
+                if self.profile_selected < self.settings.profiles.len() {
+                    let gone = self.settings.profiles.remove(self.profile_selected);
+                    if self.editing.as_deref() == Some(gone.name.as_str()) {
+                        self.editing = None;
+                    }
+                    return self.update(Message::ProfileSelect(self.profile_selected));
+                }
+            }
+            Message::ProfileRenameInput(t) => self.profile_name_buffer = t,
+            Message::ProfileRename => self.rename_profile(),
+            Message::ProfileEq(slot) => {
+                if let Some(p) = self.settings.profiles.get_mut(self.profile_selected) {
+                    p.eq_slot = slot;
+                    self.changed();
+                }
+            }
+            Message::ProfileDynamic(k) => {
+                if let Some(p) = self.settings.profiles.get_mut(self.profile_selected) {
+                    p.dynamic = k;
+                    self.changed();
+                }
+            }
+            Message::ProfileEditSliders => {
+                self.editing = self
+                    .settings
+                    .profiles
+                    .get(self.profile_selected)
+                    .map(|p| p.name.clone());
+                self.screen = Screen::Surround;
+            }
+            Message::CategoryProfile(c, name) => {
+                let cp = &mut self.settings.category_profiles;
+                match c {
+                    Category::Music => cp.music = name,
+                    Category::Game => cp.game = name,
+                    Category::Movie => cp.movie = name,
+                    Category::Ignore => {}
+                }
                 self.changed();
             }
             Message::SurroundTab(l) => {
@@ -579,15 +810,14 @@ impl App {
             }
             Message::LayoutValue(f, v) => {
                 let l = self.surround_layout();
-                let mut p = self.settings.layout_params(l);
+                let mut p = self.edit_layout_params(l);
                 fields::layout_set(&mut p, f, v);
-                self.settings.layouts.insert(l.name().into(), p.clamped());
+                self.edit_layouts().insert(l.name().into(), p.clamped());
                 self.changed();
             }
             Message::ResetLayout => {
                 let l = self.surround_layout();
-                self.settings
-                    .layouts
+                self.edit_layouts()
                     .insert(l.name().into(), LayoutParams::default_for(l));
                 self.changed();
             }
@@ -992,6 +1222,11 @@ impl App {
             if self.tray.is_none() && self.window.is_none() {
                 return self.open_window();
             }
+        }
+        if let Some(m) = self.running.as_ref().and_then(Running::mixer)
+            && self.ticks.is_multiple_of(3)
+        {
+            self.mixer_rows = m.rows();
         }
         if let Some(r) = &self.running {
             let snap = r.status();

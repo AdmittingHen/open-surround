@@ -79,6 +79,22 @@ impl Running {
     }
 }
 
+/// Why the per-app mixer (and monitor placement) is off in this mode.
+pub fn mixer_unavailable(settings: &Settings) -> String {
+    if cfg!(windows) && settings.windows_mode == presets::WindowsMode::Direct {
+        "Direct mode processes the output device as a whole, so the per-app mixer and \
+         screen placement are off. Switch to Standard or Advanced mode on the Device \
+         screen to use them."
+            .into()
+    } else if cfg!(windows) && settings.windows_mode == presets::WindowsMode::AdvancedScream {
+        "The Scream driver sends one mixed stream, so the per-app mixer and screen \
+         placement are off. Use Standard or the Open Surround driver to use them."
+            .into()
+    } else {
+        "Per-app mixing isn't available in this mode yet; all apps share the main settings.".into()
+    }
+}
+
 /// Linux: each app stream on the Open Surround sink, captured on its own.
 #[cfg(pulse_backend)]
 struct PulseStreams {
@@ -553,7 +569,8 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             let (engine, warning) = build_engine(settings, 48_000);
             let channels = engine.output_channels();
             let backend = runtime::NullBackend::new(48_000, channels);
-            let controller = Audio::Single(Box::new(Host::spawn(Box::new(backend), engine, host_cfg)));
+            let controller =
+                Audio::Single(Box::new(Host::spawn(Box::new(backend), engine, host_cfg)));
             let capture = direct_endpoints()
                 .into_iter()
                 .find(|e| e.attached)

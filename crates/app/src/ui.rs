@@ -12,6 +12,7 @@ use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse,
 };
 use layout_detect::{Channel, Layout};
+use presets::mix::{MAIN_PROFILE, MonitorChoice, ProfileChoice};
 use presets::{HrtfSetting, WindowsMode};
 use renderers::{LatencyMode, LayoutParams, OutputMode};
 
@@ -78,6 +79,10 @@ choice!(FallbackChoice, Fallback, |f| match f {
 choice!(PresetChoice, Option<PresetKind>, |p| p
     .map_or("Off", |k| k.label()));
 choice!(SlotChoice, (Option<usize>, String), |s| s.1.clone());
+// A profile pick: the choice and its label.
+choice!(ProfilePick, (ProfileChoice, String), |p| p.1.clone());
+choice!(MonitorPick, (MonitorChoice, String), |p| p.1.clone());
+choice!(NamePick, String, |n| n.clone());
 
 // ---------------------------------------------------------------- shell
 
@@ -122,6 +127,8 @@ pub fn view(app: &App) -> Element<'_, Message> {
         Screen::Surround => surround(app),
         Screen::Eq => eq_screen(app),
         Screen::Dynamic => dynamic(app),
+        Screen::Mixer => mixer(app),
+        Screen::Profiles => profiles(app),
         Screen::AutoMode => auto_mode(app),
         Screen::Device => device(app),
         Screen::Settings => settings(app),
@@ -415,17 +422,48 @@ fn home(app: &App) -> Element<'_, Message> {
 // ---------------------------------------------------------------- surround
 
 fn surround(app: &App) -> Element<'_, Message> {
-    let g = &app.settings.global;
+    let g = app.edit_global();
+    let editing_profile = app.editing_profile().is_some();
     let mut globals = column![].spacing(10);
     for f in GlobalField::for_mode(g.output_mode) {
         let f = *f;
-        globals = globals.push(slider_row(f.spec(), f.get(g), move |v| {
+        // Bass management belongs to the one real output, not to profiles.
+        if editing_profile && f == GlobalField::BassCrossover {
+            continue;
+        }
+        globals = globals.push(slider_row(f.spec(), f.get(&g), move |v| {
             Message::Global(f, v)
         }));
     }
 
+    let mut targets = vec![NamePick(MAIN_PROFILE.to_owned())];
+    targets.extend(
+        app.settings
+            .profiles
+            .iter()
+            .map(|p| NamePick(p.name.clone())),
+    );
+    let current = NamePick(
+        app.editing_profile()
+            .map_or_else(|| MAIN_PROFILE.to_owned(), |p| p.name.clone()),
+    );
+    let editing = row![
+        text("Editing").width(LABEL_WIDTH),
+        pick_list(targets, Some(current), |n| Message::EditTarget(
+            (n.0 != MAIN_PROFILE).then_some(n.0)
+        )),
+        text(if editing_profile {
+            "Apps using this profile hear these sliders. Output mode and speakers stay on the Device screen."
+        } else {
+            "The main settings: used by apps on \"Main settings\" and when no profile applies."
+        })
+        .size(13),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+
     let layout = app.surround_layout();
-    let params = app.settings.layout_params(layout);
+    let params = app.edit_layout_params(layout);
     let layouts: Vec<LayoutChoice> = Layout::ALL.iter().map(|l| LayoutChoice(*l)).collect();
     let header = row![
         text("Layout").width(LABEL_WIDTH),
@@ -461,8 +499,253 @@ fn surround(app: &App) -> Element<'_, Message> {
 
     column![
         title("Surround"),
+        editing,
         section("Global", globals),
         section("Layout sliders", per_layout),
+    ]
+    .spacing(18)
+    .into()
+}
+
+// ---------------------------------------------------------------- mixer
+
+/// Profile choices for the mixer (Auto shows what it resolves to).
+fn profile_picks(app: &App, resolved: &str) -> Vec<ProfilePick> {
+    let mut v = vec![
+        ProfilePick((ProfileChoice::Auto, format!("Auto ({resolved})"))),
+        ProfilePick((
+            ProfileChoice::Named(MAIN_PROFILE.to_owned()),
+            MAIN_PROFILE.to_owned(),
+        )),
+    ];
+    v.extend(
+        app.settings
+            .profiles
+            .iter()
+            .map(|p| ProfilePick((ProfileChoice::Named(p.name.clone()), p.name.clone()))),
+    );
+    v
+}
+
+fn monitor_picks(app: &App) -> Vec<MonitorPick> {
+    let mut v = vec![
+        MonitorPick((MonitorChoice::Auto, "Follow its window".to_owned())),
+        MonitorPick((MonitorChoice::Front, "Full surround".to_owned())),
+    ];
+    v.extend(app.settings.monitors.monitors.iter().map(|m| {
+        MonitorPick((
+            MonitorChoice::Monitor(m.id.clone()),
+            format!("Screen: {}", m.name),
+        ))
+    }));
+    v
+}
+
+fn mixer(app: &App) -> Element<'_, Message> {
+    let mut body = column![title("Mixer")].spacing(18);
+    if let Some(note) = &app.mixer_note {
+        body = body.push(section("Not available in this mode", text(note.as_str())));
+        return body.into();
+    }
+    if app.mixer_rows.is_empty() {
+        return body
+            .push(section(
+                "No apps yet",
+                text("Apps that play through Open Surround since it started show up here."),
+            ))
+            .into();
+    }
+    for r in &app.mixer_rows {
+        let mix = app.settings.app_mix(&r.id);
+        let id = r.id.clone();
+        let picks = profile_picks(app, &r.profile);
+        let current_profile = picks.iter().find(|p| p.0.0 == mix.profile).cloned();
+        let monitors = monitor_picks(app);
+        let current_monitor = monitors.iter().find(|p| p.0.0 == mix.monitor).cloned();
+        let status = if !r.playing {
+            "Not playing".to_owned()
+        } else if mix.passthrough {
+            "Playing — pass-through".to_owned()
+        } else {
+            format!(
+                "Playing{}",
+                r.layout
+                    .map_or_else(String::new, |l| format!(" — {}", l.name()))
+            )
+        };
+        let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id);
+        let header = row![
+            column![text(r.name.as_str()).size(17), text(status).size(12)]
+                .spacing(2)
+                .width(LABEL_WIDTH),
+            progress_bar(0.0..=1.0, meter(r.peak)).girth(8),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let volume = row![
+            text("Volume").width(LABEL_WIDTH),
+            slider(0.0..=100.0, mix.volume * 100.0, move |v| {
+                Message::MixVolume(i1.clone(), v / 100.0)
+            })
+            .step(1.0_f32)
+            .width(Length::Fill),
+            text(format!("{:.0} %", mix.volume * 100.0)).width(VALUE_WIDTH),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        let options = row![
+            text("Profile"),
+            pick_list(picks, current_profile, move |p| Message::MixProfile(
+                i2.clone(),
+                p.0.0
+            )),
+            text("Sound from"),
+            pick_list(monitors, current_monitor, move |p| Message::MixMonitor(
+                i3.clone(),
+                p.0.0
+            )),
+            checkbox(mix.passthrough)
+                .label("Pass-through")
+                .on_toggle(move |on| Message::MixPassthrough(i4.clone(), on)),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center);
+        body = body.push(
+            container(column![header, volume, options].spacing(10))
+                .padding(16)
+                .width(Length::Fill)
+                .style(container::rounded_box),
+        );
+    }
+    body.push(
+        text("Settings for each app are remembered for next time. Pass-through sends an app's sound to your output unprocessed.")
+            .size(12),
+    )
+    .into()
+}
+
+// ---------------------------------------------------------------- profiles
+
+fn profiles(app: &App) -> Element<'_, Message> {
+    let s = &app.settings;
+    let mut list = column![].spacing(4);
+    for (i, p) in s.profiles.iter().enumerate() {
+        list = list.push(
+            button(text(p.name.as_str()))
+                .width(Length::Fill)
+                .style(if i == app.profile_selected {
+                    button::primary
+                } else {
+                    button::text
+                })
+                .on_press(Message::ProfileSelect(i)),
+        );
+    }
+    list = list.push(
+        row![
+            button(text("New")).on_press(Message::ProfileNew),
+            button(text("Duplicate"))
+                .style(button::secondary)
+                .on_press_maybe((!s.profiles.is_empty()).then_some(Message::ProfileDuplicate)),
+        ]
+        .spacing(8),
+    );
+
+    let detail: Element<'_, Message> = match s.profiles.get(app.profile_selected) {
+        None => text("No profiles. Press New to make one from the main settings.").into(),
+        Some(p) => {
+            let mut slots = vec![SlotChoice((None, "EQ off".to_owned()))];
+            slots.extend(
+                s.eq_slots
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| SlotChoice((Some(i), e.name.clone()))),
+            );
+            let slot = slots.iter().find(|c| c.0.0 == p.eq_slot).cloned();
+            let presets: Vec<PresetChoice> = [None]
+                .into_iter()
+                .chain(PresetKind::ALL.iter().copied().map(Some))
+                .map(PresetChoice)
+                .collect();
+            column![
+                row![
+                    text("Name").width(LABEL_WIDTH),
+                    text_input("Profile name", &app.profile_name_buffer)
+                        .on_input(Message::ProfileRenameInput)
+                        .on_submit(Message::ProfileRename),
+                    button(text("Rename"))
+                        .style(button::secondary)
+                        .on_press(Message::ProfileRename),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("EQ slot").width(LABEL_WIDTH),
+                    pick_list(slots, slot, |c| Message::ProfileEq(c.0.0)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    text("Dynamic preset").width(LABEL_WIDTH),
+                    pick_list(presets, Some(PresetChoice(p.dynamic)), |c| {
+                        Message::ProfileDynamic(c.0)
+                    }),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+                row![
+                    button(text("Edit surround sliders…")).on_press(Message::ProfileEditSliders),
+                    button(text("Delete"))
+                        .style(button::danger)
+                        .on_press(Message::ProfileDelete),
+                ]
+                .spacing(10),
+            ]
+            .spacing(10)
+            .into()
+        }
+    };
+
+    let mut names = vec![NamePick(MAIN_PROFILE.to_owned())];
+    names.extend(s.profiles.iter().map(|p| NamePick(p.name.clone())));
+    let cp = &s.category_profiles;
+    let mut auto = column![
+        text("In Auto mode each app gets the profile for its category, unless you pick one in the Mixer.")
+            .size(13)
+    ]
+    .spacing(10);
+    for (cat, label, cur) in [
+        (Category::Music, "Music apps", &cp.music),
+        (Category::Game, "Games", &cp.game),
+        (Category::Movie, "Video apps", &cp.movie),
+    ] {
+        let shown = if s.profile(cur).is_some() {
+            cur.clone()
+        } else {
+            MAIN_PROFILE.to_owned()
+        };
+        auto = auto.push(
+            row![
+                text(label).width(LABEL_WIDTH),
+                pick_list(names.clone(), Some(NamePick(shown)), move |n| {
+                    Message::CategoryProfile(cat, n.0)
+                }),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        );
+    }
+
+    column![
+        title("Profiles"),
+        text("A profile is a named set of surround sliders, an EQ slot and a dynamic preset that apps can use.")
+            .size(13),
+        row![
+            container(list).width(SIDEBAR_WIDTH),
+            section("Profile", detail),
+        ]
+        .spacing(16),
+        section("Auto mode", auto),
     ]
     .spacing(18)
     .into()
