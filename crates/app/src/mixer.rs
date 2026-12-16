@@ -3,7 +3,7 @@
 //! separately and feeds the runtime's `MultiHost`, with each app's
 //! profile, placement, volume and pass-through.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -11,14 +11,23 @@ use std::time::Duration;
 use automode::{KnownApps, PlayingApp};
 use layout_detect::Layout;
 use presets::Settings;
-use presets::mix::{MAIN_PROFILE, ProfileChoice};
+use presets::mix::{MAIN_PROFILE, MonitorChoice, ProfileChoice};
 use renderers::Placement;
 use runtime::{AppKey, EngineBuilder, Mix, MultiController, StatusSnapshot};
+
+/// One app stream playing to Open Surround.
+#[derive(Debug, Clone)]
+pub struct SourceStream {
+    pub key: AppKey,
+    pub app: PlayingApp,
+    /// Process playing it (to find its windows).
+    pub pid: Option<u32>,
+}
 
 /// Where per-app audio comes from on this platform.
 pub trait StreamSource: Send {
     /// App streams playing to Open Surround right now.
-    fn streams(&mut self) -> Vec<(AppKey, PlayingApp)>;
+    fn streams(&mut self) -> Vec<SourceStream>;
     /// Start capturing one stream (interleaved 12-channel f32). The handle
     /// stops the capture when dropped.
     fn open(
@@ -32,6 +41,12 @@ pub trait StreamSource: Send {
 /// Keeps a capture running; dropping it stops the capture.
 pub type Handle = Box<dyn Send>;
 
+/// Which screen an app's windows are on (desktop window tracking).
+pub trait WindowSource: Send + Sync {
+    /// Monitor id, or `None` for "no single screen" (= centre).
+    fn monitor_for(&self, pid: Option<u32>, app_id: &str) -> Option<String>;
+}
+
 /// One app in the mixer list (apps that played since launch).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixerRow {
@@ -44,17 +59,22 @@ pub struct MixerRow {
     pub layout: Option<Layout>,
     /// The profile it is using (Auto resolved).
     pub profile: String,
+    /// Monitor id it sounds from (`None` = full surround).
+    pub screen: Option<String>,
 }
 
 struct Live {
     app: PlayingApp,
+    pid: Option<u32>,
+    /// Monitor it sounds from and the placement sent to its engine.
+    screen: Option<String>,
+    placement: Option<Placement>,
     _handle: Handle,
 }
 
 struct Shared {
     settings: Settings,
-    /// Screen placement per app id (from window tracking).
-    placements: HashMap<String, Option<Placement>>,
+    windows: Option<Arc<dyn WindowSource>>,
     live: BTreeMap<AppKey, Live>,
     /// App id → display name, in order first seen (this launch).
     seen: Vec<(String, String)>,
@@ -116,6 +136,18 @@ fn builder(eff: Settings, rate: u32, placement: Option<Placement>) -> EngineBuil
     })
 }
 
+/// The monitor an app sounds from: its mixer choice, else its window.
+fn screen_for(sh: &Shared, pid: Option<u32>, app: &PlayingApp) -> Option<String> {
+    if !sh.settings.monitors.enabled {
+        return None;
+    }
+    match sh.settings.app_mix(&app.id).monitor {
+        MonitorChoice::Front => None,
+        MonitorChoice::Monitor(id) => Some(id),
+        MonitorChoice::Auto => sh.windows.as_ref()?.monitor_for(pid, &app.id),
+    }
+}
+
 fn mix_for(settings: &Settings, app: &PlayingApp) -> Mix {
     let m = settings.app_mix(&app.id);
     Mix {
@@ -137,7 +169,7 @@ impl Mixer {
         let known = Arc::new(KnownApps::builtin());
         let shared = Arc::new(Mutex::new(Shared {
             settings: settings.clone(),
-            placements: HashMap::new(),
+            windows: None,
             live: BTreeMap::new(),
             seen: Vec::new(),
         }));
@@ -155,42 +187,73 @@ impl Mixer {
                         .live
                         .keys()
                         .copied()
-                        .filter(|k| streams.iter().all(|(s, _)| s != k))
+                        .filter(|k| streams.iter().all(|s| s.key != *k))
                         .collect();
                     for k in gone {
                         t_ctl.remove_app(k);
                         sh.live.remove(&k);
                     }
                     // New streams.
-                    for (key, app) in streams {
-                        if let Some(l) = sh.live.get_mut(&key) {
-                            l.app.active = app.active;
+                    for st in streams {
+                        if let Some(l) = sh.live.get_mut(&st.key) {
+                            l.app.active = st.app.active;
                             continue;
                         }
-                        let Ok((handle, ring)) = source.open(key, rate, block) else {
+                        let Ok((handle, ring)) = source.open(st.key, rate, block) else {
                             continue;
                         };
-                        let eff = effective(&sh.settings, &t_known, &app);
-                        let placement = sh.placements.get(&app.id).copied().flatten();
+                        let eff = effective(&sh.settings, &t_known, &st.app);
+                        let screen = screen_for(&sh, st.pid, &st.app);
+                        let placement = screen
+                            .as_deref()
+                            .and_then(|m| sh.settings.monitors.placement_for(m));
                         t_ctl.add_app(
-                            key,
+                            st.key,
                             ring,
                             builder(eff, rate, placement),
-                            mix_for(&sh.settings, &app),
+                            mix_for(&sh.settings, &st.app),
                         );
-                        if !sh.seen.iter().any(|(id, _)| *id == app.id) {
-                            sh.seen.push((app.id.clone(), app.display_name.clone()));
+                        if !sh.seen.iter().any(|(id, _)| *id == st.app.id) {
+                            sh.seen
+                                .push((st.app.id.clone(), st.app.display_name.clone()));
                         }
                         sh.live.insert(
-                            key,
+                            st.key,
                             Live {
-                                app,
+                                app: st.app,
+                                pid: st.pid,
+                                screen,
+                                placement,
                                 _handle: handle,
                             },
                         );
                     }
+                    // Follow windows (and arrangement changes) to screens.
+                    let updates: Vec<(AppKey, Option<String>, Option<Placement>)> = sh
+                        .live
+                        .iter()
+                        .filter_map(|(k, l)| {
+                            let screen = screen_for(&sh, l.pid, &l.app);
+                            let placement = screen
+                                .as_deref()
+                                .and_then(|m| sh.settings.monitors.placement_for(m));
+                            (placement != l.placement || screen != l.screen)
+                                .then_some((*k, screen, placement))
+                        })
+                        .collect();
+                    for (k, screen, placement) in updates {
+                        let Some(l) = sh.live.get(&k) else { continue };
+                        if placement != l.placement {
+                            let eff = effective(&sh.settings, &t_known, &l.app);
+                            t_ctl.set_placement(k, placement, builder(eff, rate, None));
+                        }
+                        if let Some(l) = sh.live.get_mut(&k) {
+                            l.screen = screen;
+                            l.placement = placement;
+                        }
+                    }
                     drop(sh);
-                    std::thread::sleep(Duration::from_millis(400));
+                    std::thread::sleep(Duration::from_millis(300));
                 }
             })
             .ok();
@@ -229,30 +292,16 @@ impl Mixer {
                 effective(settings, &self.known, app),
             );
             if sound_differs(&e_old, &e_new) {
-                let placement = sh.placements.get(&app.id).copied().flatten();
                 self.ctl
-                    .set_engine(*key, builder(e_new, self.rate, placement));
+                    .set_engine(*key, builder(e_new, self.rate, live.placement));
             }
         }
     }
 
-    /// Place an app's streams at a screen (`None` = full surround).
-    pub fn set_placement(&self, app_id: &str, placement: Option<Placement>) {
-        let Ok(mut sh) = self.shared.lock() else {
-            return;
-        };
-        if sh.placements.get(app_id).copied().flatten() == placement
-            && sh.placements.contains_key(app_id)
-        {
-            return;
-        }
-        sh.placements.insert(app_id.to_owned(), placement);
-        for (key, live) in &sh.live {
-            if live.app.id == app_id {
-                let eff = effective(&sh.settings, &self.known, &live.app);
-                self.ctl
-                    .set_placement(*key, placement, builder(eff, self.rate, None));
-            }
+    /// Use desktop window tracking for apps on "Follow its window".
+    pub fn set_window_source(&self, windows: Option<Arc<dyn WindowSource>>) {
+        if let Ok(mut sh) = self.shared.lock() {
+            sh.windows = windows;
         }
     }
 
@@ -280,6 +329,7 @@ impl Mixer {
                     .filter_map(|(k, _)| meters.iter().find(|m| m.key == **k))
                     .map(|m| m.peak)
                     .fold(0.0f32, f32::max);
+                let screen = streams.iter().find_map(|(_, l)| l.screen.clone());
                 let layout = streams
                     .iter()
                     .filter_map(|(k, _)| meters.iter().find(|m| m.key == **k))
@@ -300,6 +350,7 @@ impl Mixer {
                     peak,
                     layout,
                     profile: profile_name(&sh.settings, &self.known, &app),
+                    screen,
                 }
             })
             .collect()
@@ -381,6 +432,100 @@ mod tests {
         s.app_mix.get_mut("mystery").expect("entry").profile =
             ProfileChoice::Named("Deleted".into());
         assert_eq!(profile_name(&s, &known, &app("mystery")), MAIN_PROFILE);
+    }
+
+    struct OneStream;
+    impl StreamSource for OneStream {
+        fn streams(&mut self) -> Vec<SourceStream> {
+            vec![SourceStream {
+                key: 7,
+                app: app("game"),
+                pid: Some(4242),
+            }]
+        }
+        fn open(
+            &mut self,
+            _key: AppKey,
+            _rate: u32,
+            _block: usize,
+        ) -> Result<(Handle, rtrb::Consumer<f32>), String> {
+            let (tx, rx) = rtrb::RingBuffer::new(48_000);
+            Ok((Box::new(tx), rx))
+        }
+    }
+
+    struct FakeWindows(Mutex<Option<String>>);
+    impl WindowSource for FakeWindows {
+        fn monitor_for(&self, pid: Option<u32>, app_id: &str) -> Option<String> {
+            assert_eq!((pid, app_id), (Some(4242), "game"));
+            self.0.lock().ok()?.clone()
+        }
+    }
+
+    fn wait_screen(m: &Mixer, want: Option<&str>) {
+        let start = std::time::Instant::now();
+        while m.rows().first().map(|r| r.screen.clone()) != Some(want.map(str::to_owned)) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "never {want:?}: {:?}",
+                m.rows()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn apps_follow_their_window_to_a_screen() {
+        use presets::mix::{MonitorChoice, MonitorPos};
+        let mut s = Settings::default();
+        let pos = |id: &str, x: f32| MonitorPos {
+            id: id.into(),
+            name: id.into(),
+            x,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        s.monitors.monitors = vec![pos("DP-1", 0.0), pos("DP-2", 1920.0)];
+        s.monitors.front = Some("DP-1".into());
+        let rate = 48_000;
+        let ctl = runtime::MultiHost::spawn(
+            Box::new(runtime::NullBackend::new(rate, 2)),
+            runtime::MultiConfig {
+                sample_rate: rate,
+                block: 256,
+                output_mode: renderers::OutputMode::Headphones,
+                output_layout: vec![
+                    layout_detect::Channel::FrontLeft,
+                    layout_detect::Channel::FrontRight,
+                ],
+                enabled: true,
+            },
+        );
+        let m = Mixer::start(ctl, Box::new(OneStream), &s, rate, 256);
+        let windows = Arc::new(FakeWindows(Mutex::new(Some("DP-2".into()))));
+        m.set_window_source(Some(windows.clone()));
+        wait_screen(&m, Some("DP-2"));
+        // Window moves to the front screen: full surround again.
+        *windows.0.lock().expect("lock") = Some("DP-1".into());
+        wait_screen(&m, Some("DP-1"));
+        *windows.0.lock().expect("lock") = None;
+        wait_screen(&m, None);
+        // A screen picked in the mixer wins over the window.
+        s.app_mix.insert(
+            "game".into(),
+            AppMix {
+                monitor: MonitorChoice::Monitor("DP-2".into()),
+                ..AppMix::default()
+            },
+        );
+        m.apply(&s);
+        wait_screen(&m, Some("DP-2"));
+        // Placement off: nothing is placed.
+        s.monitors.enabled = false;
+        m.apply(&s);
+        wait_screen(&m, None);
+        m.shutdown();
     }
 
     #[test]

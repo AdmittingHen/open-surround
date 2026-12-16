@@ -22,6 +22,14 @@ finish-args:
   - --filesystem=xdg-config/autostart:create
   # Tray icon.
   - --talk-name=org.kde.StatusNotifierWatcher
+  # Screen placement: window tracking via a KWin script (KDE) or a Shell
+  # extension (GNOME), and screen names from Mutter. The scripts call back
+  # on org.bennas.opensurround.Windows (an app may own its own sub-names).
+  - --talk-name=org.kde.KWin
+  - --talk-name=org.gnome.Shell.Extensions
+  - --talk-name=org.gnome.Mutter.DisplayConfig
+  - --filesystem=xdg-data/opensurround:create
+  - --filesystem=xdg-data/gnome-shell/extensions/opensurround@bennas.org:create
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
 modules:

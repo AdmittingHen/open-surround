@@ -271,6 +271,8 @@ pub struct AppStream {
     /// Sink-input index (unique while the stream exists).
     pub index: u32,
     pub app: PlayingApp,
+    /// Process that plays it (to find its windows).
+    pub pid: Option<u32>,
 }
 
 /// Apps playing to the Open Surround sink, one entry per stream.
@@ -302,6 +304,7 @@ pub fn app_streams(sink_index: u32) -> Result<Vec<AppStream>, PactlError> {
             .map(|p| p.to_string_lossy().into_owned());
         out.push(AppStream {
             index,
+            pid: get("application.process.id").and_then(|p| p.parse().ok()),
             app: PlayingApp {
                 display_name: get("application.name").unwrap_or_else(|| binary.clone()),
                 id: binary,

@@ -3025,6 +3025,7 @@ dependencies = [
  "rtrb",
  "runtime",
  "serde_json",
+ "zbus",
 ]
 
 [[package]]

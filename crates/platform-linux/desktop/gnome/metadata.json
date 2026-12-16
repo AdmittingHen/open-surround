@@ -1,0 +1,7 @@
+{
+  "uuid": "opensurround@bennas.org",
+  "name": "Open Surround window tracking",
+  "description": "Tells Open Surround which screen each app's windows are on, so apps on side screens sound from that side.",
+  "shell-version": ["45", "46", "47", "48", "49", "50"],
+  "url": "https://github.com/AdmittingHen/open-surround"
+}

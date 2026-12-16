@@ -33,7 +33,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Linux system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev pkg-config libpulse-dev pulseaudio pulseaudio-utils libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libxkbcommon-dev libwayland-dev libx11-dev pkg-config libpulse-dev pulseaudio pulseaudio-utils dbus libasound2-dev
       - name: Fetch a measured HRTF for the SOFA loader test (not redistributed)
         if: runner.os == 'Linux'
         run: |
@@ -92,7 +92,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install and start a headless PulseAudio
         run: |
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends libpulse-dev pulseaudio pulseaudio-utils libasound2-dev libasound2-plugins libxkbcommon-dev libwayland-dev libx11-dev pkg-config
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libpulse-dev pulseaudio pulseaudio-utils dbus libasound2-dev libasound2-plugins libxkbcommon-dev libwayland-dev libx11-dev pkg-config
           pulseaudio -D --exit-idle-time=-1 -n --load=module-native-protocol-unix --load="module-null-sink sink_name=realout"
           pactl info
       - name: Round trip through the virtual device
@@ -103,6 +103,10 @@ jobs:
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p platform-linux --test live_multi -- --nocapture
+      - name: Window tracking over D-Bus (KWin script and GNOME extension in fake desktops)
+        env:
+          OPENSURROUND_LIVE_DBUS: "1"
+        run: dbus-run-session -- cargo test -p platform-linux --test window_tracking -- --nocapture
       - name: App mixer end to end (app appears, plays, follows its volume)
         env:
           OPENSURROUND_LIVE_PULSE: "1"

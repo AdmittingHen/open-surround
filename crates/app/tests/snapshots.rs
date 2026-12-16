@@ -123,6 +123,7 @@ fn rich_app() -> App {
             peak: 0.5,
             layout: Some(Layout::Surround71),
             profile: "Game".into(),
+            screen: Some("DP-2".into()),
         },
         MixerRow {
             id: "spotify".into(),
@@ -131,11 +132,128 @@ fn rich_app() -> App {
             peak: 0.0,
             layout: None,
             profile: "Music".into(),
+            screen: None,
         },
     ];
+    app.detected = vec![
+        screen("DP-1", "Dell U2720Q (DP-1)", 0.0, 0.0, 2560.0, 1440.0, true),
+        screen(
+            "DP-2",
+            "LG 27GL850 (DP-2)",
+            2560.0,
+            180.0,
+            1920.0,
+            1080.0,
+            false,
+        ),
+        screen(
+            "HDMI-A-1",
+            "Portrait (HDMI-A-1)",
+            -1080.0,
+            -200.0,
+            1080.0,
+            1920.0,
+            false,
+        ),
+    ];
+    assert!(open_surround::platform::merge_screens(
+        &mut app.settings.monitors,
+        &app.detected
+    ));
+    app.window_status = open_surround::platform::WindowStatus::Tracking;
+    app.monitor_selected = Some("DP-2".into());
     let _ = app.update(Message::MixVolume("spotify".into(), 0.4));
     let _ = app.update(Message::MixPassthrough("spotify".into(), true));
     app
+}
+
+fn screen(
+    id: &str,
+    name: &str,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    primary: bool,
+) -> open_surround::platform::DetectedScreen {
+    open_surround::platform::DetectedScreen {
+        id: id.into(),
+        name: name.into(),
+        x,
+        y,
+        width,
+        height,
+        primary,
+    }
+}
+
+#[test]
+fn screens_arrangement() {
+    use open_surround::platform::{WindowStatus, merge_screens};
+    let mut app = rich_app();
+    assert_eq!(
+        app.settings.monitors.front.as_deref(),
+        Some("DP-1"),
+        "primary is front"
+    );
+    assert_eq!(app.settings.monitors.monitors.len(), 3);
+
+    // Drag the side screen; a re-detect keeps the user's position.
+    let _ = app.update(Message::MonitorMoved("DP-2".into(), 2600.4, 0.0));
+    let detected = app.detected.clone();
+    assert!(!merge_screens(&mut app.settings.monitors, &detected));
+    let dp2 = app
+        .settings
+        .monitors
+        .monitors
+        .iter()
+        .find(|m| m.id == "DP-2")
+        .expect("DP-2");
+    assert_eq!((dp2.x, dp2.y), (2600.0, 0.0));
+    let p = app
+        .settings
+        .monitors
+        .placement_for("DP-2")
+        .expect("side screen placed");
+    assert!(p.azimuth_deg < -20.0, "right of front: {p:?}");
+    let up = app
+        .settings
+        .monitors
+        .placement_for("HDMI-A-1")
+        .expect("left screen placed");
+    assert!(up.azimuth_deg > 20.0, "left of front: {up:?}");
+
+    // Manual screens can be added, resized and removed.
+    let _ = app.update(Message::MonitorAdd);
+    let id = app.monitor_selected.clone().expect("selected");
+    let _ = app.update(Message::MonitorSize(id.clone(), 3840.0, 2160.0));
+    let _ = app.update(Message::MixMonitor(
+        "spotify".into(),
+        presets::mix::MonitorChoice::Monitor(id.clone()),
+    ));
+    let _ = app.update(Message::MonitorRemove(id));
+    assert_eq!(app.settings.monitors.monitors.len(), 3);
+    assert_eq!(
+        app.settings.app_mix("spotify").monitor,
+        presets::mix::MonitorChoice::Auto,
+        "apps on a removed screen go back to following their window"
+    );
+    let _ = app.update(Message::MonitorFront("DP-2".into()));
+    assert!(
+        app.settings.monitors.placement_for("DP-2").is_none(),
+        "front = full surround"
+    );
+    let _ = app.update(Message::MonitorsReset);
+    assert_eq!(app.settings.monitors.front.as_deref(), Some("DP-1"));
+
+    app.screen = Screen::Screens;
+    for (status, name) in [
+        (WindowStatus::NeedsRelogin, "screen-screens-gnome-relogin"),
+        (WindowStatus::ManualOnly, "screen-screens-x11"),
+    ] {
+        app.window_status = status;
+        capture(&app, name);
+    }
 }
 
 #[test]

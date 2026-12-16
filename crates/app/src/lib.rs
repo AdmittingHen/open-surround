@@ -40,6 +40,7 @@ pub enum Screen {
     Eq,
     Dynamic,
     Mixer,
+    Screens,
     Profiles,
     AutoMode,
     Device,
@@ -47,9 +48,10 @@ pub enum Screen {
 }
 
 impl Screen {
-    pub const ALL: [Screen; 9] = [
+    pub const ALL: [Screen; 10] = [
         Screen::Home,
         Screen::Mixer,
+        Screen::Screens,
         Screen::Surround,
         Screen::Eq,
         Screen::Dynamic,
@@ -66,6 +68,7 @@ impl Screen {
             Screen::Eq => "EQ",
             Screen::Dynamic => "Dynamic presets",
             Screen::Mixer => "Mixer",
+            Screen::Screens => "Screens",
             Screen::Profiles => "Profiles",
             Screen::AutoMode => "Auto mode",
             Screen::Device => "Device",
@@ -134,6 +137,17 @@ pub enum Message {
     MixProfile(String, ProfileChoice),
     MixPassthrough(String, bool),
     MixMonitor(String, MonitorChoice),
+    // Screens (monitor arrangement)
+    MonitorSelect(Option<String>),
+    /// Canvas drag: monitor id and its new top-left (screen pixels).
+    MonitorMoved(String, f32, f32),
+    MonitorFront(String),
+    MonitorSpread(f32),
+    MonitorsEnabled(bool),
+    MonitorAdd,
+    MonitorRemove(String),
+    MonitorSize(String, f32, f32),
+    MonitorsReset,
     // Profiles
     ProfileSelect(usize),
     ProfileNew,
@@ -250,6 +264,12 @@ pub struct App {
     pub mixer_rows: Vec<mixer::MixerRow>,
     /// Why per-app mixing is unavailable in the current mode, if it is.
     pub mixer_note: Option<String>,
+    /// Screen and window detection (None in previews / unsupported OS).
+    windows: Option<std::sync::Arc<platform::Windows>>,
+    pub window_status: platform::WindowStatus,
+    /// Screens connected right now.
+    pub detected: Vec<platform::DetectedScreen>,
+    pub monitor_selected: Option<String>,
     pub override_input: String,
     pub notice: Option<Notice>,
     /// The upmix setting was written but needs a sound-server restart.
@@ -332,6 +352,10 @@ impl App {
             profile_name_buffer: first_profile,
             mixer_rows: Vec::new(),
             mixer_note: None,
+            windows: None,
+            window_status: platform::WindowStatus::ManualOnly,
+            detected: Vec::new(),
+            monitor_selected: None,
             override_input: String::new(),
             notice: None,
             restart_pending: false,
@@ -359,6 +383,8 @@ impl App {
         app.refresh_devices();
         app.upmix_prevented = platform::upmix::is_prevented();
         app.autostart_enabled = autostart::is_enabled();
+        app.windows = platform::Windows::start();
+        app.refresh_screens();
         if !Tray::deferred() {
             app.tray = Tray::start(app.tray_queue.clone());
         }
@@ -475,6 +501,19 @@ impl App {
             self.status.layout.unwrap_or(self.surround_tab)
         } else {
             self.surround_tab
+        }
+    }
+
+    /// Pick up connected screens and the tracking status.
+    fn refresh_screens(&mut self) {
+        let Some(w) = &self.windows else { return };
+        self.window_status = w.status();
+        let detected = w.screens();
+        if detected != self.detected {
+            self.detected = detected;
+            if platform::merge_screens(&mut self.settings.monitors, &self.detected) {
+                self.changed();
+            }
         }
     }
 
@@ -737,6 +776,98 @@ impl App {
             Message::MixProfile(id, c) => self.edit_mix(&id, |m| m.profile = c),
             Message::MixPassthrough(id, on) => self.edit_mix(&id, |m| m.passthrough = on),
             Message::MixMonitor(id, c) => self.edit_mix(&id, |m| m.monitor = c),
+            Message::MonitorSelect(id) => self.monitor_selected = id,
+            Message::MonitorMoved(id, x, y) => {
+                if let Some(m) = self
+                    .settings
+                    .monitors
+                    .monitors
+                    .iter_mut()
+                    .find(|m| m.id == id)
+                {
+                    m.x = x.round();
+                    m.y = y.round();
+                    self.monitor_selected = Some(id);
+                    self.changed();
+                }
+            }
+            Message::MonitorFront(id) => {
+                self.settings.monitors.front = Some(id);
+                self.changed();
+            }
+            Message::MonitorSpread(v) => {
+                self.settings.monitors.spread_deg = v;
+                self.settings.monitors = self.settings.monitors.clone().clamped();
+                self.changed();
+            }
+            Message::MonitorsEnabled(on) => {
+                self.settings.monitors.enabled = on;
+                self.changed();
+            }
+            Message::MonitorAdd => {
+                let ms = &self.settings.monitors.monitors;
+                let n = (1..)
+                    .find(|n| !ms.iter().any(|m| m.id == format!("manual-{n}")))
+                    .unwrap_or(1);
+                let right = ms.iter().map(|m| m.x + m.width).fold(0.0f32, f32::max);
+                let id = format!("manual-{n}");
+                self.settings
+                    .monitors
+                    .monitors
+                    .push(presets::mix::MonitorPos {
+                        id: id.clone(),
+                        name: format!("Screen {}", ms.len() + 1),
+                        x: right,
+                        y: 0.0,
+                        width: 1920.0,
+                        height: 1080.0,
+                    });
+                if self.settings.monitors.front.is_none() {
+                    self.settings.monitors.front = Some(id.clone());
+                }
+                self.monitor_selected = Some(id);
+                self.changed();
+            }
+            Message::MonitorRemove(id) => {
+                let l = &mut self.settings.monitors;
+                l.monitors.retain(|m| m.id != id);
+                if l.front.as_deref() == Some(id.as_str()) {
+                    l.front = l.monitors.first().map(|m| m.id.clone());
+                }
+                for m in self.settings.app_mix.values_mut() {
+                    if m.monitor == MonitorChoice::Monitor(id.clone()) {
+                        m.monitor = MonitorChoice::Auto;
+                    }
+                }
+                self.monitor_selected = None;
+                self.changed();
+            }
+            Message::MonitorSize(id, w, h) => {
+                if let Some(m) = self
+                    .settings
+                    .monitors
+                    .monitors
+                    .iter_mut()
+                    .find(|m| m.id == id)
+                {
+                    m.width = w;
+                    m.height = h;
+                    self.changed();
+                }
+            }
+            Message::MonitorsReset => {
+                let l = &mut self.settings.monitors;
+                for d in &self.detected {
+                    if let Some(m) = l.monitors.iter_mut().find(|m| m.id == d.id) {
+                        m.x = d.x;
+                        m.y = d.y;
+                    }
+                }
+                if let Some(p) = self.detected.iter().find(|d| d.primary) {
+                    l.front = Some(p.id.clone());
+                }
+                self.changed();
+            }
             Message::ProfileSelect(i) => {
                 self.profile_selected = i.min(self.settings.profiles.len().saturating_sub(1));
                 self.profile_name_buffer = self
@@ -1227,6 +1358,9 @@ impl App {
             && self.ticks.is_multiple_of(3)
         {
             self.mixer_rows = m.rows();
+        }
+        if self.ticks.is_multiple_of(10) {
+            self.refresh_screens();
         }
         if let Some(r) = &self.running {
             let snap = r.status();

@@ -83,6 +83,7 @@ choice!(SlotChoice, (Option<usize>, String), |s| s.1.clone());
 choice!(ProfilePick, (ProfileChoice, String), |p| p.1.clone());
 choice!(MonitorPick, (MonitorChoice, String), |p| p.1.clone());
 choice!(NamePick, String, |n| n.clone());
+choice!(SizePick, (f32, f32), |s| format!("{:.0} × {:.0}", s.0, s.1));
 
 // ---------------------------------------------------------------- shell
 
@@ -128,6 +129,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
         Screen::Eq => eq_screen(app),
         Screen::Dynamic => dynamic(app),
         Screen::Mixer => mixer(app),
+        Screen::Screens => screens(app),
         Screen::Profiles => profiles(app),
         Screen::AutoMode => auto_mode(app),
         Screen::Device => device(app),
@@ -567,8 +569,18 @@ fn mixer(app: &App) -> Element<'_, Message> {
         } else if mix.passthrough {
             "Playing — pass-through".to_owned()
         } else {
+            let screen = r.screen.as_ref().map_or_else(String::new, |id| {
+                let name = app
+                    .settings
+                    .monitors
+                    .monitors
+                    .iter()
+                    .find(|m| &m.id == id)
+                    .map_or(id.as_str(), |m| m.name.as_str());
+                format!(" — from {name}")
+            });
             format!(
-                "Playing{}",
+                "Playing{}{screen}",
                 r.layout
                     .map_or_else(String::new, |l| format!(" — {}", l.name()))
             )
@@ -622,6 +634,325 @@ fn mixer(app: &App) -> Element<'_, Message> {
             .size(12),
     )
     .into()
+}
+
+// ---------------------------------------------------------------- screens
+
+/// Screen pixels → canvas pixels.
+#[derive(Debug, Clone, Copy)]
+struct View {
+    scale: f32,
+    min_x: f32,
+    min_y: f32,
+    ox: f32,
+    oy: f32,
+}
+
+impl View {
+    fn fit(ms: &[presets::mix::MonitorPos], size: iced::Size) -> Self {
+        const PAD: f32 = 28.0;
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for m in ms {
+            x0 = x0.min(m.x);
+            y0 = y0.min(m.y);
+            x1 = x1.max(m.x + m.width);
+            y1 = y1.max(m.y + m.height);
+        }
+        if ms.is_empty() {
+            (x0, y0, x1, y1) = (0.0, 0.0, 1920.0, 1080.0);
+        }
+        // Room to drag a screen past the current edges.
+        let (bw, bh) = ((x1 - x0) * 1.3, (y1 - y0) * 1.5);
+        let scale = ((size.width - 2.0 * PAD) / bw)
+            .min((size.height - 2.0 * PAD) / bh)
+            .max(1e-3);
+        Self {
+            scale,
+            min_x: x0,
+            min_y: y0,
+            ox: (size.width - (x1 - x0) * scale) / 2.0,
+            oy: (size.height - (y1 - y0) * scale) / 2.0,
+        }
+    }
+
+    fn to_canvas(self, x: f32, y: f32) -> Point {
+        Point::new(
+            (x - self.min_x) * self.scale + self.ox,
+            (y - self.min_y) * self.scale + self.oy,
+        )
+    }
+
+    fn to_screen(self, p: Point) -> (f32, f32) {
+        (
+            (p.x - self.ox) / self.scale + self.min_x,
+            (p.y - self.oy) / self.scale + self.min_y,
+        )
+    }
+}
+
+/// The monitor arrangement: drag screens to where they are around you.
+struct Arrangement<'a> {
+    layout: &'a presets::mix::MonitorLayout,
+    selected: Option<&'a str>,
+    connected: Vec<&'a str>,
+}
+
+#[derive(Default)]
+struct DragState {
+    drag: Option<(String, f32, f32, View)>,
+}
+
+impl canvas::Program<Message> for Arrangement<'_> {
+    type State = DragState;
+
+    fn update(
+        &self,
+        state: &mut DragState,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Mouse(ev) = event else {
+            return None;
+        };
+        match ev {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let p = cursor.position_in(bounds)?;
+                let view = View::fit(&self.layout.monitors, bounds.size());
+                let (sx, sy) = view.to_screen(p);
+                let hit = self.layout.monitors.iter().rev().find(|m| {
+                    sx >= m.x && sx <= m.x + m.width && sy >= m.y && sy <= m.y + m.height
+                });
+                let id = hit.map(|m| {
+                    state.drag = Some((m.id.clone(), sx - m.x, sy - m.y, view));
+                    m.id.clone()
+                });
+                Some(canvas::Action::publish(Message::MonitorSelect(id)).and_capture())
+            }
+            mouse::Event::CursorMoved { .. } => {
+                let (id, gx, gy, view) = state.drag.clone()?;
+                let p = cursor.position()?;
+                let (sx, sy) = view.to_screen(Point::new(p.x - bounds.x, p.y - bounds.y));
+                Some(
+                    canvas::Action::publish(Message::MonitorMoved(id, sx - gx, sy - gy))
+                        .and_capture(),
+                )
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                state.drag.take()?;
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &DragState,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let palette = theme.extended_palette();
+        // Keep the view still while dragging so the screen follows the mouse.
+        let view = state
+            .drag
+            .as_ref()
+            .map_or_else(|| View::fit(&self.layout.monitors, bounds.size()), |d| d.3);
+        let front = self.layout.front_monitor().map(|m| m.id.as_str());
+        for m in &self.layout.monitors {
+            let tl = view.to_canvas(m.x, m.y);
+            let size = iced::Size::new(m.width * view.scale, m.height * view.scale);
+            let rect = Path::rectangle(tl, size);
+            let is_front = front == Some(m.id.as_str());
+            let fill = if is_front {
+                palette.primary.weak.color
+            } else {
+                palette.background.strong.color
+            };
+            frame.fill(&rect, fill);
+            let selected = self.selected == Some(m.id.as_str());
+            frame.stroke(
+                &rect,
+                Stroke::default()
+                    .with_color(if selected {
+                        palette.primary.strong.color
+                    } else {
+                        palette.background.weak.color
+                    })
+                    .with_width(if selected { 3.0 } else { 1.5 }),
+            );
+            let mut label = m.name.clone();
+            if is_front {
+                label.push_str("\nStraight ahead");
+            } else if let Some(p) = self.layout.placement_for(&m.id) {
+                label.push_str(&format!("\n{}", direction(p)));
+            }
+            if !self.connected.is_empty() && !self.connected.contains(&m.id.as_str()) {
+                label.push_str("\n(not connected)");
+            }
+            frame.fill_text(canvas::Text {
+                content: label,
+                position: Point::new(tl.x + size.width / 2.0, tl.y + size.height / 2.0),
+                max_width: size.width - 8.0,
+                color: palette.background.base.text,
+                size: iced::Pixels(13.0),
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &DragState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.drag.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        let Some(p) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        let (sx, sy) = View::fit(&self.layout.monitors, bounds.size()).to_screen(p);
+        if self
+            .layout
+            .monitors
+            .iter()
+            .any(|m| sx >= m.x && sx <= m.x + m.width && sy >= m.y && sy <= m.y + m.height)
+        {
+            mouse::Interaction::Grab
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
+/// "35° left, 10° up".
+fn direction(p: renderers::Placement) -> String {
+    let side = match p.azimuth_deg {
+        a if a > 0.5 => format!("{a:.0}° left"),
+        a if a < -0.5 => format!("{:.0}° right", -a),
+        _ => "centre".to_owned(),
+    };
+    match p.elevation_deg {
+        e if e > 0.5 => format!("{side}, {e:.0}° up"),
+        e if e < -0.5 => format!("{side}, {:.0}° down", -e),
+        _ => side,
+    }
+}
+
+fn screens(app: &App) -> Element<'_, Message> {
+    use crate::platform::WindowStatus as W;
+    let l = &app.settings.monitors;
+    let status = match &app.window_status {
+        W::Tracking => "Apps follow their windows: an app on a side screen sounds from that side.".to_owned(),
+        W::Starting => "Starting window tracking…".to_owned(),
+        W::NeedsRelogin => "Window tracking is installed. GNOME loads it after you log out and back in once; until then, pick each app's screen in the Mixer.".to_owned(),
+        W::ManualOnly => "This session can't report window positions (X11), so arrange your screens here and pick each app's screen in the Mixer.".to_owned(),
+        W::Unsupported(d) => format!("Window tracking isn't available on {d}. Arrange your screens here and pick each app's screen in the Mixer."),
+        W::Failed(e) => format!("Window tracking failed: {e}. You can still pick each app's screen in the Mixer."),
+    };
+    let arrangement = canvas::Canvas::new(Arrangement {
+        layout: l,
+        selected: app.monitor_selected.as_deref(),
+        connected: app.detected.iter().map(|d| d.id.as_str()).collect(),
+    })
+    .width(Length::Fill)
+    .height(320);
+
+    let mut body = column![
+        title("Screens"),
+        text(status).size(13),
+        toggler(l.enabled)
+            .label("Play apps from their screen")
+            .on_toggle(Message::MonitorsEnabled),
+        container(arrangement)
+            .style(container::rounded_box)
+            .width(Length::Fill),
+        text("Drag screens to match where they sit around you. Apps on the straight-ahead screen, and apps with no window, keep full surround.")
+            .size(12),
+    ]
+    .spacing(14);
+
+    let selected = app
+        .monitor_selected
+        .as_ref()
+        .and_then(|id| l.monitors.iter().find(|m| &m.id == id));
+    if let Some(m) = selected {
+        let id = m.id.clone();
+        let is_front = l.front_monitor().is_some_and(|f| f.id == m.id);
+        let connected = app.detected.iter().any(|d| d.id == m.id);
+        let mut controls = row![
+            button(text(if is_front {
+                "Straight ahead ✓"
+            } else {
+                "Make straight ahead"
+            }))
+            .on_press_maybe((!is_front).then(|| Message::MonitorFront(id.clone()))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        if !connected {
+            let sizes: Vec<SizePick> = [
+                (1920.0, 1080.0),
+                (2560.0, 1440.0),
+                (3440.0, 1440.0),
+                (3840.0, 2160.0),
+                (1080.0, 1920.0),
+            ]
+            .into_iter()
+            .map(SizePick)
+            .collect();
+            let i1 = id.clone();
+            controls = controls
+                .push(text("Size"))
+                .push(pick_list(
+                    sizes,
+                    Some(SizePick((m.width, m.height))),
+                    move |s| Message::MonitorSize(i1.clone(), s.0.0, s.0.1),
+                ))
+                .push(
+                    button(text("Remove"))
+                        .style(button::danger)
+                        .on_press(Message::MonitorRemove(id.clone())),
+                );
+        }
+        body = body.push(section(m.name.as_str(), controls));
+    }
+
+    body = body.push(section(
+        "Sound",
+        column![
+            slider_row(
+                fields::Spec {
+                    label: "Farthest screen at",
+                    min: 10.0,
+                    max: 150.0,
+                    step: 1.0,
+                    unit: "°",
+                    scale: 1.0,
+                    help: "How far round the farthest screen's centre sits.",
+                },
+                l.spread_deg,
+                Message::MonitorSpread
+            ),
+            row![
+                button(text("Add a screen")).on_press(Message::MonitorAdd),
+                button(text("Reset to the desktop's arrangement"))
+                    .style(button::secondary)
+                    .on_press_maybe((!app.detected.is_empty()).then_some(Message::MonitorsReset)),
+            ]
+            .spacing(10),
+        ]
+        .spacing(10),
+    ));
+    body.into()
 }
 
 // ---------------------------------------------------------------- profiles

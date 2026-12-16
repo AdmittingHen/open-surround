@@ -79,6 +79,168 @@ impl Running {
     }
 }
 
+/// A screen the desktop reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetectedScreen {
+    pub id: String,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub primary: bool,
+}
+
+/// How screen and window detection is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowStatus {
+    /// Apps follow their windows.
+    Tracking,
+    Starting,
+    /// GNOME: log out and back in once to load the extension.
+    NeedsRelogin,
+    /// Arrange screens and pick each app's screen by hand (X11).
+    ManualOnly,
+    Unsupported(String),
+    Failed(String),
+}
+
+/// Screen and window detection for the session.
+pub struct Windows {
+    #[cfg(target_os = "linux")]
+    tracker: platform_linux::windows::Tracker,
+}
+
+impl std::fmt::Debug for Windows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Windows").finish_non_exhaustive()
+    }
+}
+
+impl Windows {
+    pub fn start() -> Option<std::sync::Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        {
+            Some(std::sync::Arc::new(Self {
+                tracker: platform_linux::windows::Tracker::start(),
+            }))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    pub fn status(&self) -> WindowStatus {
+        #[cfg(target_os = "linux")]
+        {
+            use platform_linux::windows::TrackerStatus as T;
+            match self.tracker.status() {
+                T::Tracking => WindowStatus::Tracking,
+                T::Starting => WindowStatus::Starting,
+                T::NeedsRelogin => WindowStatus::NeedsRelogin,
+                T::ManualOnly => WindowStatus::ManualOnly,
+                T::Unsupported(d) => WindowStatus::Unsupported(d),
+                T::Failed(e) => WindowStatus::Failed(e),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            WindowStatus::ManualOnly
+        }
+    }
+
+    pub fn screens(&self) -> Vec<DetectedScreen> {
+        #[cfg(target_os = "linux")]
+        {
+            self.tracker
+                .monitors()
+                .into_iter()
+                .map(|m| DetectedScreen {
+                    id: m.id,
+                    name: m.name,
+                    x: m.x as f32,
+                    y: m.y as f32,
+                    width: m.width as f32,
+                    height: m.height as f32,
+                    primary: m.primary,
+                })
+                .collect()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+impl crate::mixer::WindowSource for Windows {
+    fn monitor_for(&self, pid: Option<u32>, app_id: &str) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.tracker.monitor_for(pid, app_id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (pid, app_id);
+            None
+        }
+    }
+}
+
+/// Merge detected screens into the arrangement: new screens appear where
+/// the desktop puts them, known ones keep the user's position. Returns
+/// whether anything changed.
+pub fn merge_screens(
+    layout: &mut presets::mix::MonitorLayout,
+    detected: &[DetectedScreen],
+) -> bool {
+    let before = layout.clone();
+    let fresh = layout.monitors.is_empty();
+    for d in detected {
+        match layout.monitors.iter_mut().find(|m| m.id == d.id) {
+            Some(m) => {
+                m.name.clone_from(&d.name);
+                m.width = d.width;
+                m.height = d.height;
+            }
+            None => {
+                // Next to the others if the user already arranged some.
+                let (x, y) = if fresh || !overlaps(&layout.monitors, d) {
+                    (d.x, d.y)
+                } else {
+                    let right = layout
+                        .monitors
+                        .iter()
+                        .map(|m| m.x + m.width)
+                        .fold(0.0f32, f32::max);
+                    (right, 0.0)
+                };
+                layout.monitors.push(presets::mix::MonitorPos {
+                    id: d.id.clone(),
+                    name: d.name.clone(),
+                    x,
+                    y,
+                    width: d.width,
+                    height: d.height,
+                });
+            }
+        }
+    }
+    if layout.front.is_none()
+        && let Some(p) = detected.iter().find(|d| d.primary).or(detected.first())
+    {
+        layout.front = Some(p.id.clone());
+    }
+    *layout != before
+}
+
+fn overlaps(ms: &[presets::mix::MonitorPos], d: &DetectedScreen) -> bool {
+    ms.iter().any(|m| {
+        d.x < m.x + m.width && m.x < d.x + d.width && d.y < m.y + m.height && m.y < d.y + d.height
+    })
+}
+
 /// Why the per-app mixer (and monitor placement) is off in this mode.
 pub fn mixer_unavailable(settings: &Settings) -> String {
     if cfg!(windows) && settings.windows_mode == presets::WindowsMode::Direct {
@@ -103,11 +265,15 @@ struct PulseStreams {
 
 #[cfg(pulse_backend)]
 impl crate::mixer::StreamSource for PulseStreams {
-    fn streams(&mut self) -> Vec<(runtime::AppKey, PlayingApp)> {
+    fn streams(&mut self) -> Vec<crate::mixer::SourceStream> {
         platform_linux::app_streams(self.sink_index)
             .unwrap_or_default()
             .into_iter()
-            .map(|s| (s.index, s.app))
+            .map(|s| crate::mixer::SourceStream {
+                key: s.index,
+                app: s.app,
+                pid: s.pid,
+            })
             .collect()
     }
 

@@ -17,6 +17,8 @@ pub mod upmix;
 
 #[cfg(target_os = "linux")]
 pub mod appcapture;
+#[cfg(target_os = "linux")]
+pub mod windows;
 
 /// Application name on our own audio streams.
 pub const APP_NAME: &str = "Open Surround";
