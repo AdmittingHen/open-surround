@@ -17,7 +17,7 @@ use hrtf::HrtfSource;
 use layout_detect::{Channel, ChannelSet, Detection, DetectorConfig, Layout, LayoutDetector};
 
 use crate::interpreter::{Interpreter, stereo_downmix};
-use crate::params::{GlobalParams, LatencyMode, LayoutParams, OutputMode};
+use crate::params::{GlobalParams, LatencyMode, LayoutParams, OutputMode, Placement};
 use crate::room::Room;
 use crate::speaker_out::SpeakerOut;
 use crate::speakers::{SLOTS, positions};
@@ -110,6 +110,20 @@ impl FilterBuilder {
             .collect()
     }
 
+    /// Filters for an app placed at a screen (left and right channel).
+    pub fn build_placed(&self, placement: Placement) -> [EarFilters; 2] {
+        let max_len = MAX_PARTITIONS * self.plan.block();
+        placement.ears().map(|p| {
+            let h = self.hrtf.hrir(p.azimuth_deg, p.elevation_deg);
+            let l = &h.left[..h.left.len().min(max_len)];
+            let r = &h.right[..h.right.len().min(max_len)];
+            [
+                FilterSpectra::new(&self.plan, l),
+                FilterSpectra::new(&self.plan, r),
+            ]
+        })
+    }
+
     /// Filters for every layout.
     pub fn build_all(&self, params: &[LayoutParams; 12]) -> Vec<LayoutFilters> {
         Layout::ALL
@@ -159,6 +173,9 @@ pub struct Engine {
     downmix: [Vec<f32>; 2],
     crossfeed_state: [f32; 2],
     stopped: Option<ChannelSet>,
+    /// Side-monitor placement: stereo rendered at these positions.
+    placement: Option<Placement>,
+    placed_filters: Option<[EarFilters; 2]>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -207,6 +224,8 @@ impl Engine {
             downmix: [vec![0.0; block], vec![0.0; block]],
             crossfeed_state: [0.0; 2],
             stopped: None,
+            placement: None,
+            placed_filters: None,
             global,
             cfg,
         };
@@ -332,6 +351,37 @@ impl Engine {
         let idx = layout_index(layout);
         self.layout_params[idx] = params.clamped();
         std::mem::replace(&mut self.filters[idx], filters)
+    }
+
+    /// Place this engine's audio at a screen (`None` = normal surround),
+    /// building filters on this thread.
+    pub fn set_placement(&mut self, placement: Option<Placement>) {
+        let built = placement.map(|p| {
+            let p = p.clamped();
+            (p, self.filter_builder().build_placed(p))
+        });
+        drop(self.install_placement(built));
+    }
+
+    /// Swap in a placement with prebuilt filters. Real-time safe; returns
+    /// the old filters for dropping off the audio thread.
+    pub fn install_placement(
+        &mut self,
+        placed: Option<(Placement, [EarFilters; 2])>,
+    ) -> Option<[EarFilters; 2]> {
+        let (placement, filters) = match placed {
+            Some((p, f)) => (Some(p), Some(f)),
+            None => (None, None),
+        };
+        self.placement = placement;
+        self.speaker_out.set_placement(placement.map(|p| p.ears()));
+        // New directions: the slot histories restart cleanly.
+        self.silent_blocks = [0; SLOTS];
+        std::mem::replace(&mut self.placed_filters, filters)
+    }
+
+    pub fn placement(&self) -> Option<Placement> {
+        self.placement
     }
 
     /// Change global sliders. Changing the output mode or speaker set changes
@@ -477,15 +527,27 @@ impl Engine {
         }
 
         let layout = det.layout.unwrap_or(Layout::Stereo);
-        let lp = self.layout_params[layout_index(layout)];
-        self.interpreter.process(
-            layout,
-            &lp,
-            &self.global,
-            &self.inputs,
-            &mut self.feeds,
-            &mut self.lfe,
-        );
+        if self.placement.is_some() {
+            // Placed at a screen: the app's sound as a stereo pair there.
+            let [l, r] = &mut self.feeds[..2] else {
+                unreachable!("at least two slots")
+            };
+            stereo_downmix(&self.inputs, b, l, r);
+            for f in &mut self.feeds[2..] {
+                f.iter_mut().for_each(|s| *s = 0.0);
+            }
+            self.lfe.iter_mut().for_each(|s| *s = 0.0);
+        } else {
+            let lp = self.layout_params[layout_index(layout)];
+            self.interpreter.process(
+                layout,
+                &lp,
+                &self.global,
+                &self.inputs,
+                &mut self.feeds,
+                &mut self.lfe,
+            );
+        }
 
         match self.global.output_mode {
             OutputMode::Headphones | OutputMode::StereoSpeakers => {
@@ -557,7 +619,10 @@ impl Engine {
                 self.silent_blocks[slot] = 0;
             }
             self.history[slot].push(feed);
-            let [fl, fr] = &self.filters[idx][slot];
+            let [fl, fr] = match (&self.placed_filters, slot) {
+                (Some(p), 0 | 1) => &p[slot],
+                _ => &self.filters[idx][slot],
+            };
             self.history[slot].mac(fl, 1.0, &mut self.acc[0]);
             self.history[slot].mac(fr, 1.0, &mut self.acc[1]);
         }
@@ -583,8 +648,9 @@ impl Engine {
             self.ears[1][s] = self.ears[1][s] * direct + self.wet[1][s] * wet_gain + lfe;
         }
 
-        // Surround intensity: blend toward a plain stereo downmix.
-        if g.surround_intensity < 1.0 {
+        // Surround intensity: blend toward a plain stereo downmix (not for a
+        // placed app, whose position is the point).
+        if g.surround_intensity < 1.0 && self.placement.is_none() {
             let [dl, dr] = &mut self.downmix;
             stereo_downmix(&self.inputs, b, dl, dr);
             let k = g.surround_intensity;

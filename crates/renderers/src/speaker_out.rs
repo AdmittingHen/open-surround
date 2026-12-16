@@ -9,7 +9,7 @@ use dsp_core::delay::DelayLine;
 use layout_detect::{Channel, ChannelSet};
 
 use crate::params::GlobalParams;
-use crate::speakers::{Position, SLOT_CHANNELS, SLOTS, nominal_position};
+use crate::speakers::{FL, FR, Position, SLOT_CHANNELS, SLOTS, nominal_position};
 
 const MAX_DELAY_MS: f32 = 50.0;
 
@@ -28,6 +28,12 @@ pub struct SpeakerOut {
     lp: Vec<[Biquad; 2]>,
     crossover_hz: f32,
     virtualize: bool,
+    /// Placed app: where the front pair is panned instead of FL/FR.
+    placement: Option<[Position; 2]>,
+    // Speaker rings for panning (computed once; keeps panning allocation-free).
+    present: Vec<(usize, Position)>,
+    horizontal: Vec<(usize, Position)>,
+    tops: Vec<(usize, Position)>,
 }
 
 impl SpeakerOut {
@@ -57,8 +63,32 @@ impl SpeakerOut {
             lp: vec![[Biquad::default(); 2]; n],
             crossover_hz: -1.0,
             virtualize: !g.virtualize_missing,
+            placement: None,
+            present: Vec::new(),
+            horizontal: Vec::new(),
+            tops: Vec::new(),
             channels,
         };
+        me.present = me
+            .channels
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c != Channel::Lfe)
+            .map(|(i, c)| (i, nominal_position(*c)))
+            .collect();
+        me.horizontal = me
+            .present
+            .iter()
+            .copied()
+            .filter(|(_, p)| p.elevation_deg == 0.0)
+            .collect();
+        me.tops = me
+            .present
+            .iter()
+            .copied()
+            .filter(|(_, p)| p.elevation_deg > 0.0)
+            .collect();
+        me.build_matrix();
         me.configure(g);
         me
     }
@@ -96,15 +126,22 @@ impl SpeakerOut {
         }
     }
 
+    /// Pan the front pair (FL/FR slots) to these positions instead of the
+    /// front speakers (`None` = normal). Allocation-free.
+    pub fn set_placement(&mut self, placement: Option<[Position; 2]>) {
+        if self.placement != placement {
+            self.placement = placement;
+            self.build_matrix();
+        }
+    }
+
     fn build_matrix(&mut self) {
         let n = self.channels.len();
-        let present: Vec<(usize, Position)> = self
-            .channels
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c != Channel::Lfe)
-            .map(|(i, c)| (i, nominal_position(*c)))
-            .collect();
+        let ring: &[(usize, Position)] = if self.horizontal.len() >= 2 {
+            &self.horizontal
+        } else {
+            &self.present
+        };
         for slot in 0..SLOTS {
             let row = &mut self.matrix[slot];
             row.iter_mut().for_each(|g| *g = 0.0);
@@ -119,24 +156,40 @@ impl SpeakerOut {
                 } else {
                     1.0
                 };
-                let horizontal: Vec<(usize, Position)> = present
-                    .iter()
-                    .copied()
-                    .filter(|(_, p)| p.elevation_deg == 0.0)
-                    .collect();
-                let ring = if horizontal.len() >= 2 {
-                    &horizontal
-                } else {
-                    &present
-                };
                 let (a, b, t) = pair_for(ring, target.azimuth_deg);
                 let theta = t * std::f32::consts::FRAC_PI_2;
                 row[a] += gain * theta.cos();
                 row[b] += gain * theta.sin();
             }
         }
+        // Placed app: its stereo pair is panned to the placement positions.
+        if let Some(ears) = self.placement {
+            let tops = &self.tops;
+            for (slot, target) in [(FL, ears[0]), (FR, ears[1])] {
+                let row = &mut self.matrix[slot];
+                row.iter_mut().for_each(|g| *g = 0.0);
+                let (a, b, t) = pair_for(ring, target.azimuth_deg);
+                let theta = t * std::f32::consts::FRAC_PI_2;
+                // Raised screens lean on height speakers when present.
+                let up = (target.elevation_deg / 45.0).clamp(0.0, 1.0);
+                let floor = if tops.len() >= 2 {
+                    (1.0 - up).sqrt()
+                } else {
+                    1.0
+                };
+                row[a] += floor * theta.cos();
+                row[b] += floor * theta.sin();
+                if tops.len() >= 2 && up > 0.0 {
+                    let (ta, tb, tt) = pair_for(tops, target.azimuth_deg);
+                    let th = tt * std::f32::consts::FRAC_PI_2;
+                    row[ta] += up.sqrt() * th.cos();
+                    row[tb] += up.sqrt() * th.sin();
+                }
+            }
+        }
         // LFE: to the sub if present, otherwise split to the fronts at −3 dB.
-        self.lfe_matrix = vec![0.0; n];
+        self.lfe_matrix.iter_mut().for_each(|g| *g = 0.0);
+        let _ = n;
         match self.lfe_index {
             Some(i) => self.lfe_matrix[i] = 1.0,
             None => {
@@ -198,30 +251,34 @@ impl SpeakerOut {
 
 /// Adjacent pair of speakers (by azimuth) around `az`, and the pan position
 /// `t` (0 = first, 1 = second) between them.
+/// The two ring speakers either side of `az` and how far between them it
+/// lies (0 = first, 1 = second). Allocation-free.
 fn pair_for(ring: &[(usize, Position)], az: f32) -> (usize, usize, f32) {
     let norm = |a: f32| a.rem_euclid(360.0);
-    let mut sorted: Vec<(usize, f32)> = ring
-        .iter()
-        .map(|(i, p)| (*i, norm(p.azimuth_deg)))
-        .collect();
-    sorted.sort_by(|a, b| a.1.total_cmp(&b.1));
     let target = norm(az);
-    for k in 0..sorted.len() {
-        let (ia, aa) = sorted[k];
-        let (ib, mut ab) = sorted[(k + 1) % sorted.len()];
-        if ab <= aa {
-            ab += 360.0;
+    // Nearest speaker at or "below" the target going around the circle,
+    // and the nearest strictly above it.
+    let mut below: Option<(usize, f32)> = None; // (index, distance down)
+    let mut above: Option<(usize, f32)> = None; // (index, distance up)
+    for &(i, p) in ring {
+        let a = norm(p.azimuth_deg);
+        let down = norm(target - a);
+        let up = norm(a - target);
+        if below.is_none_or(|(_, d)| down < d) {
+            below = Some((i, down));
         }
-        let mut t_az = target;
-        if t_az < aa {
-            t_az += 360.0;
-        }
-        if t_az >= aa && t_az <= ab {
-            let span = (ab - aa).max(1e-3);
-            return (ia, ib, (t_az - aa) / span);
+        if up > 0.0 && above.is_none_or(|(_, d)| up < d) {
+            above = Some((i, up));
         }
     }
-    (sorted[0].0, sorted[0].0, 0.0)
+    match (below, above) {
+        (Some((ia, da)), Some((ib, db))) => {
+            let span = (da + db).max(1e-3);
+            (ia, ib, da / span)
+        }
+        (Some((ia, _)), None) => (ia, ia, 0.0),
+        _ => (0, 0, 0.0),
+    }
 }
 
 #[cfg(test)]

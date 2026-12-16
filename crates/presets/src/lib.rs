@@ -10,6 +10,7 @@
 //! Every import is validated and clamped; nothing in a preset is executed.
 
 pub mod build;
+pub mod mix;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -85,6 +86,14 @@ pub struct Settings {
     /// Windows Standard mode: the virtual cable to capture (`None` = the
     /// first one found).
     pub capture_device: Option<String>,
+    /// Named profiles apps can use (Music/Game/Movie to start with).
+    pub profiles: Vec<mix::Profile>,
+    /// Auto mode: which profile each app category uses.
+    pub category_profiles: mix::CategoryProfiles,
+    /// Per-app mixer settings, keyed by app id.
+    pub app_mix: BTreeMap<String, mix::AppMix>,
+    /// Monitor arrangement for placing apps.
+    pub monitors: mix::MonitorLayout,
 }
 
 impl Default for Settings {
@@ -117,11 +126,23 @@ impl Default for Settings {
             prevent_system_upmix: true,
             windows_mode: WindowsMode::Standard,
             capture_device: None,
+            profiles: Vec::new(),
+            category_profiles: mix::CategoryProfiles::default(),
+            app_mix: BTreeMap::new(),
+            monitors: mix::MonitorLayout::default(),
         }
+        .with_default_profiles()
     }
 }
 
 impl Settings {
+    fn with_default_profiles(mut self) -> Self {
+        if self.profiles.is_empty() {
+            self.profiles = mix::default_profiles(&self);
+        }
+        self
+    }
+
     /// Repair anything out of range (hand edits, older versions, imports).
     pub fn sanitized(mut self) -> Self {
         self.global = self.global.clamped();
@@ -160,6 +181,35 @@ impl Settings {
         }
         self.dynamic_presets = presets;
         self.auto = std::mem::take(&mut self.auto).sanitized();
+        // Profiles: repaired, unique non-empty names, valid EQ slots.
+        let slots = self.eq_slots.len();
+        let mut seen = std::collections::BTreeSet::new();
+        self.profiles.retain(|p| {
+            !p.name.trim().is_empty() && p.name != mix::MAIN_PROFILE && seen.insert(p.name.clone())
+        });
+        for p in &mut self.profiles {
+            p.global = p.global.clamped();
+            for l in Layout::ALL {
+                let v = p
+                    .layouts
+                    .get(l.name())
+                    .copied()
+                    .unwrap_or_else(|| LayoutParams::default_for(l));
+                p.layouts.insert(l.name().to_owned(), v.clamped());
+            }
+            p.layouts
+                .retain(|k, _| Layout::ALL.iter().any(|l| l.name() == k));
+            if p.eq_slot.is_some_and(|i| i >= slots) {
+                p.eq_slot = None;
+            }
+        }
+        if self.profiles.is_empty() {
+            self.profiles = mix::default_profiles(&self);
+        }
+        for m in self.app_mix.values_mut() {
+            *m = std::mem::take(m).clamped();
+        }
+        self.monitors = std::mem::take(&mut self.monitors).clamped();
         self
     }
 

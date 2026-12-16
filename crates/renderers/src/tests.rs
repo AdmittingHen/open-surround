@@ -407,3 +407,82 @@ fn params_round_trip_through_json() {
     let lp: LayoutParams = serde_json::from_str(r#"{"front_angle_deg": 45}"#).expect("parse");
     assert_eq!(lp.front_angle_deg, 45.0);
 }
+
+fn placed(az: f32) -> crate::Placement {
+    crate::Placement {
+        azimuth_deg: az,
+        elevation_deg: 0.0,
+        width_deg: 20.0,
+    }
+}
+
+#[test]
+fn placement_moves_the_sound_toward_its_screen() {
+    let input = multichannel(&[Channel::FrontLeft, Channel::FrontRight], 48_000, 0.3);
+    let mut ratio = Vec::new();
+    for az in [70.0, 0.0, -70.0] {
+        let mut e = engine(dry());
+        e.set_placement(Some(placed(az)));
+        let (out, _) = run(&mut e, &input);
+        let half = out.len() / 2;
+        let l = energy(&channel(&out[half..], 2, 0));
+        let r = energy(&channel(&out[half..], 2, 1));
+        ratio.push(l / r);
+    }
+    assert!(
+        ratio[0] > 2.0,
+        "left screen louder in the left ear: {ratio:?}"
+    );
+    assert!(
+        ratio[2] < 0.5,
+        "right screen louder in the right ear: {ratio:?}"
+    );
+    assert!(
+        (0.7..1.4).contains(&ratio[1]),
+        "centre stays balanced: {ratio:?}"
+    );
+}
+
+#[test]
+fn placement_drops_surround_to_a_stereo_pair() {
+    // A 5.1 app on a side screen: no rear or LFE content leaks around.
+    let mut g = dry();
+    g.output_mode = OutputMode::SurroundSpeakers;
+    let speakers = ChannelSet::of(&[
+        Channel::FrontLeft,
+        Channel::FrontRight,
+        Channel::FrontCenter,
+        Channel::Lfe,
+        Channel::SideLeft,
+        Channel::SideRight,
+    ]);
+    let mut e = engine_with(g, speakers);
+    e.set_placement(Some(placed(100.0)));
+    let input = multichannel(
+        &[
+            Channel::FrontLeft,
+            Channel::FrontRight,
+            Channel::FrontCenter,
+            Channel::SideLeft,
+            Channel::SideRight,
+        ],
+        48_000,
+        0.2,
+    );
+    let (out, _) = run(&mut e, &input);
+    let n = e.output_channels();
+    let ch = |i| energy(&channel(&out, n, i));
+    // Order: FL FR FC LFE SL SR. Everything sits around the left side.
+    assert!(
+        ch(4) > 4.0 * ch(5),
+        "SL dominates SR: {} vs {}",
+        ch(4),
+        ch(5)
+    );
+    assert!(ch(4) > ch(1), "SL louder than FR");
+    // (The sub still gets bass from the mains through bass management.)
+    // Back to normal: surround returns.
+    e.set_placement(None);
+    let (out, _) = run(&mut e, &input);
+    assert!(energy(&channel(&out, n, 5)) > 0.1, "SR used again");
+}

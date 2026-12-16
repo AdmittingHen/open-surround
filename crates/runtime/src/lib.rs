@@ -15,8 +15,13 @@
 
 pub mod backend;
 pub mod host;
+pub mod multi;
 pub mod status;
 
 pub use backend::{Backend, BackendError, NullBackend, TestBackend};
 pub use host::{Controller, Host, HostConfig};
+pub use multi::{
+    AppKey, AppMeter, AppStatus, EngineBuilder, MAX_APPS, Mix, MultiConfig, MultiController,
+    MultiHost,
+};
 pub use status::{Status, StatusSnapshot};

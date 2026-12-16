@@ -76,3 +76,54 @@ fn process_never_allocates() {
         }
     }
 }
+
+#[test]
+fn placement_changes_and_placed_processing_never_allocate() {
+    use renderers::Placement;
+    let speakers = ChannelSet::of(&[
+        Channel::FrontLeft,
+        Channel::FrontRight,
+        Channel::FrontCenter,
+        Channel::Lfe,
+        Channel::SideLeft,
+        Channel::SideRight,
+    ]);
+    for mode in [OutputMode::Headphones, OutputMode::SurroundSpeakers] {
+        let cfg = EngineConfig {
+            speakers,
+            ..EngineConfig::new(48_000.0)
+        };
+        let mut e = Engine::new(
+            cfg,
+            Arc::new(SphericalHead::new(HeadSize::Medium, 48_000.0)),
+            GlobalParams {
+                output_mode: mode,
+                ..GlobalParams::default()
+            },
+        );
+        let b = e.block_frames();
+        let input = vec![0.1f32; b * 12];
+        let mut out = vec![0.0f32; b * e.output_channels()];
+        let p = Placement {
+            azimuth_deg: 60.0,
+            elevation_deg: 20.0,
+            width_deg: 25.0,
+        };
+        // Filters are built off the audio thread, then installed on it.
+        let filters = e.filter_builder().build_placed(p);
+        let mut old = None;
+        assert_no_alloc(|| {
+            old = e.install_placement(Some((p, filters)));
+            for _ in 0..200 {
+                e.process(&input, &mut out);
+            }
+        });
+        drop(old);
+        let mut back = None;
+        assert_no_alloc(|| {
+            back = e.install_placement(None);
+            e.process(&input, &mut out);
+        });
+        drop(back);
+    }
+}

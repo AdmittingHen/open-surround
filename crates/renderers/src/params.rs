@@ -348,3 +348,42 @@ impl LayoutParams {
         self
     }
 }
+
+/// Where an app's sound comes from when it is on a side or upper monitor:
+/// its stereo pair, narrowed to `width_deg`, centred at this direction.
+/// Azimuth positive = left (SOFA convention), elevation positive = up.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Placement {
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub width_deg: f32,
+}
+
+impl Placement {
+    /// Values kept in range (and NaN repaired).
+    pub fn clamped(self) -> Self {
+        let fix =
+            |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Self {
+            azimuth_deg: fix(self.azimuth_deg, -180.0, 180.0, 0.0),
+            elevation_deg: fix(self.elevation_deg, -45.0, 80.0, 0.0),
+            width_deg: fix(self.width_deg, 2.0, 90.0, 30.0),
+        }
+    }
+
+    /// Positions of the left and right channels.
+    pub fn ears(&self) -> [crate::speakers::Position; 2] {
+        let p = self.clamped();
+        let half = p.width_deg / 2.0;
+        [
+            crate::speakers::Position {
+                azimuth_deg: p.azimuth_deg + half,
+                elevation_deg: p.elevation_deg,
+            },
+            crate::speakers::Position {
+                azimuth_deg: p.azimuth_deg - half,
+                elevation_deg: p.elevation_deg,
+            },
+        ]
+    }
+}

@@ -13,8 +13,8 @@ pub mod speaker_out;
 pub mod speakers;
 pub mod xtc;
 
-pub use engine::{Engine, EngineConfig, EqSettings, FilterBuilder, LayoutFilters};
-pub use params::{GlobalParams, LatencyMode, LayoutField, LayoutParams, OutputMode};
+pub use engine::{EarFilters, Engine, EngineConfig, EqSettings, FilterBuilder, LayoutFilters};
+pub use params::{GlobalParams, LatencyMode, LayoutField, LayoutParams, OutputMode, Placement};
 
 #[cfg(test)]
 mod tests;
