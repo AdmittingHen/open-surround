@@ -265,13 +265,25 @@ fn remove_stale_sinks() -> Result<(), PactlError> {
 }
 
 /// Apps currently playing to Open Surround (for Auto mode).
-pub fn playing_apps(sink_index: u32) -> Result<Vec<PlayingApp>, PactlError> {
+/// An app's playback stream on Open Surround (one app may have several).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppStream {
+    /// Sink-input index (unique while the stream exists).
+    pub index: u32,
+    pub app: PlayingApp,
+}
+
+/// Apps playing to the Open Surround sink, one entry per stream.
+pub fn app_streams(sink_index: u32) -> Result<Vec<AppStream>, PactlError> {
     let v = pactl_json(&["list", "sink-inputs"])?;
-    let mut apps = Vec::new();
+    let mut out = Vec::new();
     for s in v.as_array().into_iter().flatten() {
         if s["sink"].as_u64() != Some(u64::from(sink_index)) {
             continue;
         }
+        let Some(index) = s["index"].as_u64().and_then(|i| u32::try_from(i).ok()) else {
+            continue;
+        };
         let props = &s["properties"];
         let get = |k: &str| props[k].as_str().map(str::to_owned);
         let binary = get("application.process.binary")
@@ -288,14 +300,25 @@ pub fn playing_apps(sink_index: u32) -> Result<Vec<PlayingApp>, PactlError> {
         let path = get("application.process.id")
             .and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok())
             .map(|p| p.to_string_lossy().into_owned());
-        apps.push(PlayingApp {
-            display_name: get("application.name").unwrap_or_else(|| binary.clone()),
-            id: binary,
-            path,
-            active: !s["corked"].as_bool().unwrap_or(false),
+        out.push(AppStream {
+            index,
+            app: PlayingApp {
+                display_name: get("application.name").unwrap_or_else(|| binary.clone()),
+                id: binary,
+                path,
+                active: !s["corked"].as_bool().unwrap_or(false),
+            },
         });
     }
-    Ok(apps)
+    Ok(out)
+}
+
+/// Apps playing to the Open Surround sink.
+pub fn playing_apps(sink_index: u32) -> Result<Vec<PlayingApp>, PactlError> {
+    Ok(app_streams(sink_index)?
+        .into_iter()
+        .map(|s| s.app)
+        .collect())
 }
 
 #[cfg(test)]

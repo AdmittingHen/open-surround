@@ -3015,11 +3015,13 @@ name = "platform-linux"
 version = "0.1.0"
 dependencies = [
  "automode",
+ "dsp-core",
  "hrtf",
  "layout-detect",
  "libpulse-binding",
  "libpulse-simple-binding",
  "renderers",
+ "rtrb",
  "runtime",
  "serde_json",
 ]

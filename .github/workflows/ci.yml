@@ -99,6 +99,10 @@ jobs:
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p platform-linux --test live_pulse -- --nocapture
+      - name: Per-app mixing round trip (two apps captured and mixed separately)
+        env:
+          OPENSURROUND_LIVE_PULSE: "1"
+        run: cargo test -p platform-linux --test live_multi -- --nocapture
       - name: Round trip through the cpal stream pair (Windows/macOS code path, via ALSA)
         env:
           OPENSURROUND_LIVE_CPAL: "1"

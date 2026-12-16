@@ -24,9 +24,28 @@ pub struct PulseBackend {
     playback: Option<Simple>,
     in_bytes: Vec<u8>,
     out_bytes: Vec<u8>,
+    /// False: playback only (per-app mixing captures each app separately).
+    capture: bool,
 }
 
 impl PulseBackend {
+    /// Playback only, to the real output (per-app mixing).
+    pub fn playback_only(
+        rate: u32,
+        block: usize,
+        output_device: Option<String>,
+        output_layout: &[layout_detect::Channel],
+    ) -> Result<Self, BackendError> {
+        Self::open(
+            rate,
+            block,
+            String::new(),
+            output_device,
+            output_layout,
+            false,
+        )
+    }
+
     /// `output_layout`: the engine's output channel order.
     pub fn new(
         rate: u32,
@@ -34,6 +53,17 @@ impl PulseBackend {
         monitor: String,
         output_device: Option<String>,
         output_layout: &[layout_detect::Channel],
+    ) -> Result<Self, BackendError> {
+        Self::open(rate, block, monitor, output_device, output_layout, true)
+    }
+
+    fn open(
+        rate: u32,
+        block: usize,
+        monitor: String,
+        output_device: Option<String>,
+        output_layout: &[layout_detect::Channel],
+        capture: bool,
     ) -> Result<Self, BackendError> {
         let out_map = output_layout
             .iter()
@@ -51,6 +81,7 @@ impl PulseBackend {
             playback: None,
             in_bytes: vec![0; block * 12 * 4],
             out_bytes: vec![0; (block + 1) * output_layout.len() * 4],
+            capture,
         };
         me.connect()?;
         Ok(me)
@@ -76,17 +107,23 @@ impl PulseBackend {
             minreq: u32::MAX,
             fragsize: (self.block * frame_in) as u32,
         };
-        let record = Simple::new(
-            None,
-            APP_NAME,
-            Direction::Record,
-            Some(&self.monitor),
-            &format!("{SINK_DESCRIPTION} capture"),
-            &in_spec,
-            Some(&in_map),
-            Some(&in_attr),
-        )
-        .map_err(|e| BackendError::Disconnected(format!("capture: {e}")))?;
+        let record = if self.capture {
+            Some(
+                Simple::new(
+                    None,
+                    APP_NAME,
+                    Direction::Record,
+                    Some(&self.monitor),
+                    &format!("{SINK_DESCRIPTION} capture"),
+                    &in_spec,
+                    Some(&in_map),
+                    Some(&in_attr),
+                )
+                .map_err(|e| BackendError::Disconnected(format!("capture: {e}")))?,
+            )
+        } else {
+            None
+        };
 
         let out_spec = Spec {
             format: Format::F32le,
@@ -117,13 +154,13 @@ impl PulseBackend {
             Some(&out_attr),
         )
         .map_err(|e| BackendError::Disconnected(format!("playback: {e}")))?;
-        self.record = Some(record);
+        self.record = record;
         self.playback = Some(playback);
         Ok(())
     }
 
     fn ensure_connected(&mut self) -> Result<(), BackendError> {
-        if self.record.is_none() || self.playback.is_none() {
+        if (self.capture && self.record.is_none()) || self.playback.is_none() {
             self.record = None;
             self.playback = None;
             self.connect()?;
@@ -151,7 +188,12 @@ impl Backend for PulseBackend {
     fn read(&mut self, buf: &mut [f32]) -> Result<(), BackendError> {
         self.ensure_connected()?;
         let bytes = &mut self.in_bytes[..buf.len() * 4];
-        if let Err(e) = self.record.as_ref().expect("connected").read(bytes) {
+        let Some(record) = self.record.as_ref() else {
+            // Playback-only backend: there is nothing to capture.
+            buf.fill(0.0);
+            return Ok(());
+        };
+        if let Err(e) = record.read(bytes) {
             self.record = None;
             return Err(BackendError::Disconnected(format!("capture: {e}")));
         }
@@ -184,7 +226,10 @@ impl Backend for PulseBackend {
 
     fn device_latency_us(&mut self) -> Option<u64> {
         let p = self.playback.as_ref()?.get_latency().ok()?.0;
-        let r = self.record.as_ref()?.get_latency().ok()?.0;
+        let r = match &self.record {
+            Some(r) => r.get_latency().ok()?.0,
+            None => 0,
+        };
         Some(p + r)
     }
 }

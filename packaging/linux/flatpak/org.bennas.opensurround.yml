@@ -73,8 +73,6 @@ modules:
       - /bin/padsp
       - /bin/pamon
       - /bin/paplay
-      - /bin/parec
-      - /bin/parecord
       - /bin/pasuspender
       - /bin/pa-info
 

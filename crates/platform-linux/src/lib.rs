@@ -15,6 +15,9 @@ pub mod pactl;
 mod pulse;
 pub mod upmix;
 
+#[cfg(target_os = "linux")]
+pub mod appcapture;
+
 /// Application name on our own audio streams.
 pub const APP_NAME: &str = "Open Surround";
 
@@ -22,7 +25,8 @@ pub const APP_NAME: &str = "Open Surround";
 pub use pulse::PulseBackend;
 
 pub use pactl::{
-    OutputDevice, ServerInfo, VirtualSink, list_outputs, playing_apps, resolve_output, server_info,
+    AppStream, OutputDevice, ServerInfo, VirtualSink, app_streams, list_outputs, playing_apps,
+    resolve_output, server_info,
 };
 
 /// Sink name of the virtual device.
