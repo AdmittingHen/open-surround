@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Arch Linux package for Open Surround (plan 18). Builds a tagged release.
-pkgname=open-surround
-pkgver=0.1.0
+# Arch Linux package for Open Surround (plan 18), built from the latest
+# code on main. Usage, from this folder:  makepkg -si
+pkgname=open-surround-git
+_name=open-surround
+pkgver=0.1.0.r0.g0000000
 pkgrel=1
 pkgdesc="Spatial (Atmos-like) sound for headphones and speakers"
 arch=('x86_64' 'aarch64')
@@ -9,25 +11,34 @@ url="https://github.com/AdmittingHen/open-surround"
 license=('AGPL-3.0-only')
 depends=('libpulse' 'libxkbcommon' 'wayland' 'libx11' 'hicolor-icon-theme')
 optdepends=('pipewire-pulse: PipeWire sound server' 'pulseaudio: PulseAudio sound server')
-makedepends=('cargo' 'python')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+makedepends=('git' 'cargo' 'python')
+provides=("$_name")
+conflicts=("$_name")
+source=("$_name::git+$url.git#branch=main")
 sha256sums=('SKIP')
 
+pkgver() {
+  cd "$_name"
+  local v
+  v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+  printf "%s.r%s.g%s" "$v" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
 prepare() {
-  cd "$pkgname-$pkgver"
+  cd "$_name"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$pkgname-$pkgver"
+  cd "$_name"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
   cargo build --frozen --release -p open-surround
   python packaging/icon.py target/icons 32 48 64 128 256
 }
 
 package() {
-  cd "$pkgname-$pkgver"
+  cd "$_name"
   install -Dm755 target/release/open-surround "$pkgdir/usr/bin/open-surround"
   install -Dm644 packaging/linux/org.bennas.opensurround.desktop -t "$pkgdir/usr/share/applications/"
   install -Dm644 packaging/linux/org.bennas.opensurround.metainfo.xml -t "$pkgdir/usr/share/metainfo/"

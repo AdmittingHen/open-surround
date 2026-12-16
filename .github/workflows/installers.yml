@@ -114,18 +114,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: makepkg in Arch Linux from this commit
+        with:
+          fetch-depth: 0 # pkgver() counts commits
+      - name: makepkg in Arch Linux (the real PKGBUILD, pointed at this commit)
         run: |
-          V=${{ needs.version.outputs.version }}
-          git archive --prefix="open-surround-$V/" -o "packaging/linux/arch/open-surround-$V.tar.gz" HEAD
-          docker run --rm -v "$PWD/packaging/linux/arch:/build" archlinux:latest bash -c "
-            pacman -Syu --noconfirm --needed base-devel rust python libpulse libxkbcommon wayland libx11 hicolor-icon-theme &&
-            useradd -m builder && cp -r /build /home/builder/pkg && chown -R builder /home/builder/pkg &&
-            cd /home/builder/pkg &&
-            sed -i 's|^source=.*|source=(\"open-surround-$V.tar.gz\")|' PKGBUILD &&
-            su builder -c 'makepkg --noconfirm' &&
-            pacman -U --noconfirm open-surround-*.pkg.tar.zst && test -x /usr/bin/open-surround &&
-            pacman -R --noconfirm open-surround && test ! -e /usr/bin/open-surround"
+          docker run --rm -v "$PWD:/repo:ro" archlinux:latest bash -c '
+            set -e
+            pacman -Syu --noconfirm --needed base-devel git rust python libpulse libxkbcommon wayland libx11 hicolor-icon-theme
+            git config --system --add safe.directory "*"
+            useradd -m builder
+            cp -r /repo/packaging/linux/arch /home/builder/pkg && chown -R builder /home/builder/pkg
+            cd /home/builder/pkg
+            sed -i "s|^source=.*|source=(\"open-surround::git+file:///repo#commit=${{ github.sha }}\")|" PKGBUILD
+            su builder -c "makepkg --noconfirm"
+            pacman -U --noconfirm open-surround-git-*.pkg.tar.zst
+            test -x /usr/bin/open-surround
+            pacman -R --noconfirm open-surround-git
+            test ! -e /usr/bin/open-surround'
 
   windows-driver:
     name: windows driver (Advanced mode)
