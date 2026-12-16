@@ -137,11 +137,46 @@ pub fn resolve_output(requested: Option<&str>) -> Result<String, PactlError> {
     }
     let default = server_info()?.default_sink;
     if let Some(n) = pick(&default) {
+        // Remember the user's real default: once they make Open Surround the
+        // default, this is where its sound should go.
+        remember_real_output(&n);
+        return Ok(n);
+    }
+    // The default is Open Surround itself: use the last real default.
+    if let Some(n) = last_real_output().as_deref().and_then(pick) {
         return Ok(n);
     }
     outputs.first().map(|o| o.name.clone()).ok_or_else(|| {
         PactlError("no speakers or headphones found to send processed audio to".into())
     })
+}
+
+fn last_output_file() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
+        })?;
+    Some(base.join("opensurround").join("last-real-output"))
+}
+
+fn remember_real_output(name: &str) {
+    if let Some(f) = last_output_file() {
+        if std::fs::read_to_string(&f).ok().as_deref() == Some(name) {
+            return;
+        }
+        if let Some(dir) = f.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(f, name);
+    }
+}
+
+fn last_real_output() -> Option<String> {
+    std::fs::read_to_string(last_output_file()?)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
 }
 
 /// The 12-channel "Open Surround" device.

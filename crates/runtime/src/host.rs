@@ -375,10 +375,14 @@ fn audio_thread(
     let window = ((0.1 * sr) / b as f32).ceil().max(4.0) as usize;
     let mut win_min = usize::MAX;
     let mut win_len = 0usize;
-    // Far too much queued (start-up backlog, a device that stalled): skip
-    // whole blocks until the queue is back near its target. One short jump
-    // instead of permanent extra latency.
-    let mut catching_up = false;
+    // Far too much queued (start-up backlog, a device that stalled): skip a
+    // fixed number of whole blocks sized to the excess — one short jump
+    // instead of permanent extra latency. Bounded and rate-limited, so even
+    // a backend that over-reports its queue can only cause a brief gap,
+    // never silence.
+    let mut skip_blocks = 0usize;
+    let mut since_catch_up = usize::MAX / 2;
+    let catch_up_every = window * 30; // ~3 s
     // Latency shown to the user: the lowest device report per window (some
     // servers report brief upward spikes when streams start or go idle).
     let mut lat_min = u64::MAX;
@@ -449,14 +453,12 @@ fn audio_thread(
         // Drift control (see above): at most one frame dropped or repeated
         // per window, inaudible.
         let mut frames = b;
+        since_catch_up = since_catch_up.saturating_add(1);
         if let Some(q) = backend.output_queue_frames() {
-            if catching_up {
-                if q > target + b {
-                    frames = 0;
-                    status.add_adjustment();
-                } else {
-                    catching_up = false;
-                }
+            if skip_blocks > 0 {
+                skip_blocks -= 1;
+                frames = 0;
+                status.add_adjustment();
             }
             win_min = win_min.min(q);
             win_len += 1;
@@ -464,8 +466,10 @@ fn audio_thread(
                 let low = win_min;
                 win_min = usize::MAX;
                 win_len = 0;
-                if low > target + 4 * b {
-                    catching_up = true;
+                if low > target + 4 * b && since_catch_up >= catch_up_every {
+                    // At most ~100 ms of skipping per episode.
+                    skip_blocks = ((low - target) / b).min(window);
+                    since_catch_up = 0;
                 } else if frames != 0 && low > target {
                     frames = b - 1;
                     status.add_adjustment();

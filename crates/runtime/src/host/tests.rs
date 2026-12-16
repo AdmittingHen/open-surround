@@ -169,3 +169,31 @@ fn recovers_from_disconnects() {
     let returned = ctl.shutdown();
     assert!(returned.is_some());
 }
+
+#[test]
+fn keeps_playing_when_the_device_reports_a_large_queue() {
+    // Real sound cards report 20–50 ms of their own buffering. Even if a
+    // backend counts that as queued audio, playback must keep flowing.
+    let backend = TestBackend::new(48_000, 2);
+    backend.io.lock().expect("io").queue = Some(2400); // 50 ms, permanently
+    let io = backend.clone();
+    let blocks = 3000; // ~8 s of audio
+    let frames = blocks * 128;
+    backend.push_input(&noise51(frames));
+    let ctl = Host::spawn(
+        Box::new(backend),
+        engine(GlobalParams::default()),
+        HostConfig::default(),
+    );
+    assert!(wait_until(|| io.pending_input() == 0));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    drop(ctl);
+    let out = io.take_output();
+    let written = out.len() / 2;
+    assert!(
+        written as f64 > frames as f64 * 0.9,
+        "wrote {written} of {frames} frames"
+    );
+    let energy: f32 = out.iter().map(|v| v * v).sum();
+    assert!(energy > 1.0, "audible output");
+}

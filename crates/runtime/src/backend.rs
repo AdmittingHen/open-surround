@@ -98,6 +98,8 @@ pub struct TestIo {
     pub input: VecDeque<f32>,
     pub output: Vec<f32>,
     pub fail_reads: usize,
+    /// Reported playback queue (frames), to exercise drift control.
+    pub queue: Option<usize>,
 }
 
 /// Scripted backend for tests: reads from a queue (silence when empty, and
@@ -158,6 +160,10 @@ impl Backend for TestBackend {
         std::thread::sleep(std::time::Duration::from_micros(200));
         Ok(())
     }
+    fn output_queue_frames(&mut self) -> Option<usize> {
+        self.io.lock().ok()?.queue
+    }
+
     fn write(&mut self, buf: &[f32]) -> Result<(), BackendError> {
         self.io
             .lock()

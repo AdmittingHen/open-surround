@@ -66,8 +66,11 @@ impl PulseBackend {
         };
         let in_map = Map::new_from_string(CHANNEL_MAP)
             .map_err(|()| BackendError::Fatal("bad channel map".into()))?;
+        // Capture: a small maximum buffer. If audio ever piles up (start-up,
+        // differing device clocks), the server drops the oldest data rather
+        // than letting latency grow without limit.
         let in_attr = BufferAttr {
-            maxlength: u32::MAX,
+            maxlength: (8 * self.block * frame_in) as u32,
             tlength: u32::MAX,
             prebuf: u32::MAX,
             minreq: u32::MAX,
@@ -173,10 +176,11 @@ impl Backend for PulseBackend {
         Ok(())
     }
 
-    fn output_queue_frames(&mut self) -> Option<usize> {
-        let us = self.playback.as_ref()?.get_latency().ok()?.0;
-        Some((us as f64 * f64::from(self.rate) / 1e6) as usize)
-    }
+    // No `output_queue_frames`: PulseAudio's latency figure includes the
+    // sound card's own buffer (20–50 ms on real hardware), so it can't tell
+    // how much *we* have queued, and drift control acting on it muted the
+    // output. Blocking writes (tlength = 3 blocks) and the capture buffer
+    // limit keep latency bounded without it.
 
     fn device_latency_us(&mut self) -> Option<u64> {
         let p = self.playback.as_ref()?.get_latency().ok()?.0;

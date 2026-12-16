@@ -228,7 +228,13 @@ fn live_round_trip_through_pulse() {
     drop(ctl);
 
     // 3) Open Surround as the system default must never become our own
-    //    output (feedback loop).
+    //    output (feedback loop); the last real default is used instead.
+    let ok = Command::new("pactl")
+        .args(["set-default-sink", TEST_OUT])
+        .status()
+        .expect("pactl");
+    assert!(ok.success());
+    assert_eq!(resolve_output(None).expect("resolve"), TEST_OUT);
     let ok = Command::new("pactl")
         .args(["set-default-sink", SINK_NAME])
         .status()
