@@ -56,8 +56,11 @@ impl AppCapture {
                 // When the app's stream ends, PipeWire would otherwise move
                 // this recording to the default source (the microphone),
                 // playing the mic through the speakers: a feedback howl.
-                // With this the recording ends with the stream.
+                // With these the recording ends (PipeWire 1.0) or stays
+                // unlinked and silent (1.6) until we stop it.
                 "--property=node.dont-reconnect=true",
+                // WirePlumber 0.5: never link to a fallback source.
+                "--property=node.dont-fallback=true",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
