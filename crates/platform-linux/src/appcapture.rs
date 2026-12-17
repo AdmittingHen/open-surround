@@ -53,6 +53,11 @@ impl AppCapture {
                 &format!("--latency-msec={latency_ms}"),
                 &format!("--client-name={APP_NAME}"),
                 "--stream-name=Open Surround app capture",
+                // When the app's stream ends, PipeWire would otherwise move
+                // this recording to the default source (the microphone),
+                // playing the mic through the speakers: a feedback howl.
+                // With this the recording ends with the stream.
+                "--property=node.dont-reconnect=true",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -70,32 +75,31 @@ impl AppCapture {
         let thread = std::thread::Builder::new()
             .name(format!("opensurround-capture-{index}"))
             .spawn(move || {
-                let mut buf = vec![0u8; block * DEVICE_CHANNELS * 4];
-                let mut carry: Vec<u8> = Vec::with_capacity(4);
+                let frame_bytes = DEVICE_CHANNELS * 4;
+                let mut buf = vec![0u8; block * frame_bytes];
+                // Bytes of a frame split across reads.
+                let mut carry: Vec<u8> = Vec::with_capacity(frame_bytes);
+                let mut frame = [0.0f32; DEVICE_CHANNELS];
                 while !flag.load(Ordering::Relaxed) {
                     let n = match stdout.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => n,
                     };
-                    let mut bytes = &buf[..n];
-                    // Finish a sample split across reads.
-                    if !carry.is_empty() {
-                        let need = 4 - carry.len();
-                        let take = need.min(bytes.len());
-                        carry.extend_from_slice(&bytes[..take]);
-                        bytes = &bytes[take..];
-                        if carry.len() == 4 {
-                            let _ = prod
-                                .push(f32::from_le_bytes([carry[0], carry[1], carry[2], carry[3]]));
-                            carry.clear();
+                    carry.extend_from_slice(&buf[..n]);
+                    let whole = carry.len() / frame_bytes * frame_bytes;
+                    for f in carry[..whole].chunks_exact(frame_bytes) {
+                        for (v, b) in frame.iter_mut().zip(f.as_chunks::<4>().0) {
+                            *v = f32::from_le_bytes(*b);
+                        }
+                        // Whole frames only: a dropped single sample would
+                        // shift every channel after it.
+                        if prod.slots() >= DEVICE_CHANNELS {
+                            for &v in &frame {
+                                let _ = prod.push(v);
+                            }
                         }
                     }
-                    let (whole, rest) = bytes.as_chunks::<4>();
-                    for b in whole {
-                        // Full ring: the mixer is behind; drop (it trims too).
-                        let _ = prod.push(f32::from_le_bytes(*b));
-                    }
-                    carry.extend_from_slice(rest);
+                    carry.drain(..whole);
                 }
             })?;
         Ok((

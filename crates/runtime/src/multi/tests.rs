@@ -206,3 +206,122 @@ fn pass_through_maps_speaker_channels() {
     pass_through(&input, &mut st, &layout[..2], OutputMode::Headphones);
     assert!((st[0] - 0.5 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
 }
+
+/// Plays like `Recorder`, and on every write delivers the next burst of
+/// the app's audio, like a sound server handing over fragments.
+struct Bursty {
+    out: Arc<Mutex<Vec<f32>>>,
+    left: usize,
+    feed: rtrb::Producer<f32>,
+    n: usize,
+    /// Audio arrives only once the app is in the mix (as with a capture
+    /// started for a new stream).
+    go: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Frames arriving per write: uneven, but one block (128) per write on
+/// average.
+const BURSTS: [usize; 8] = [192, 0, 320, 0, 0, 384, 128, 0];
+
+impl Backend for Bursty {
+    fn name(&self) -> String {
+        "bursty".into()
+    }
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+    fn output_channels(&self) -> usize {
+        2
+    }
+    fn read(&mut self, _: &mut [f32]) -> Result<(), BackendError> {
+        Ok(())
+    }
+    fn write(&mut self, buf: &[f32]) -> Result<(), BackendError> {
+        if self.left == 0 {
+            return Err(BackendError::Fatal("done".into()));
+        }
+        self.left -= 1;
+        self.out.lock().expect("out").extend_from_slice(buf);
+        std::thread::sleep(Duration::from_micros(300));
+        if !self.go.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        for _ in 0..BURSTS[self.n % BURSTS.len()] {
+            for ch in 0..DEVICE_CHANNELS {
+                let _ = self.feed.push(if ch < 2 { 0.25 } else { 0.0 });
+            }
+        }
+        self.n += 1;
+        Ok(())
+    }
+}
+
+/// Bursty arrival must still play gap-free once started.
+#[test]
+fn bursty_input_plays_without_gaps() {
+    let (p, c) = rtrb::RingBuffer::<f32>::new(48_000 * DEVICE_CHANNELS);
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ctl = MultiHost::spawn(
+        Box::new(Bursty {
+            out: out.clone(),
+            left: 3000,
+            feed: p,
+            n: 0,
+            go: go.clone(),
+        }),
+        cfg(),
+    );
+    ctl.add_app(
+        1,
+        c,
+        builder(),
+        Mix {
+            volume: 1.0,
+            passthrough: true,
+        },
+    );
+    for _ in 0..5000 {
+        if !ctl.apps().snapshot().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!ctl.apps().snapshot().is_empty(), "app added");
+    go.store(true, Ordering::Relaxed);
+    for _ in 0..4000 {
+        if !ctl.status().snapshot().running && out.lock().expect("out").len() >= 3000 * 256 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(ctl);
+    let out = out.lock().expect("out").clone();
+    let left: Vec<f32> = out.iter().step_by(2).copied().collect();
+    let start = left.iter().position(|v| *v > 0.1).expect("app played");
+    let gaps = left[start..].iter().filter(|v| **v < 0.1).count();
+    assert!(
+        left.len() - start > 1000 * 128,
+        "played {} frames",
+        left.len() - start
+    );
+    assert_eq!(gaps, 0, "silent frames after the app started");
+}
+
+/// A sound shorter than the start-up buffer (a click, a short beep) still
+/// plays once nothing more arrives.
+#[test]
+fn a_very_short_sound_still_plays() {
+    let out = run(400, |c| {
+        c.add_app(
+            1,
+            app_input(100, 0.5),
+            builder(),
+            Mix {
+                volume: 1.0,
+                passthrough: true,
+            },
+        );
+    });
+    assert!(energy(&out) > 0.5, "short sound played: {}", energy(&out));
+}

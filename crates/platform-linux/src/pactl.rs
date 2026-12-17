@@ -278,6 +278,11 @@ pub struct AppStream {
 /// Apps playing to the Open Surround sink, one entry per stream.
 pub fn app_streams(sink_index: u32) -> Result<Vec<AppStream>, PactlError> {
     let v = pactl_json(&["list", "sink-inputs"])?;
+    Ok(parse_app_streams(&v, sink_index))
+}
+
+/// App streams on sink `sink_index` from `pactl -f json list sink-inputs`.
+pub fn parse_app_streams(v: &serde_json::Value, sink_index: u32) -> Vec<AppStream> {
     let mut out = Vec::new();
     for s in v.as_array().into_iter().flatten() {
         if s["sink"].as_u64() != Some(u64::from(sink_index)) {
@@ -288,15 +293,25 @@ pub fn app_streams(sink_index: u32) -> Result<Vec<AppStream>, PactlError> {
         };
         let props = &s["properties"];
         let get = |k: &str| props[k].as_str().map(str::to_owned);
-        let binary = get("application.process.binary")
-            .or_else(|| get("application.id"))
-            .or_else(|| get("application.name"))
-            .unwrap_or_default();
+        // Every stream on our sink must be captured, or it is not heard:
+        // streams without app details (PipeWire-native routes such as a
+        // player's own EQ path, ALSA plug-in streams) are named from what
+        // they do have.
+        let binary = [
+            "application.process.binary",
+            "application.id",
+            "application.name",
+            "node.name",
+            "media.name",
+        ]
+        .iter()
+        .find_map(|k| get(k).filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| format!("stream-{index}"));
         // Our own capture/playback streams are not "apps playing".
         let own = get("application.process.id")
             .is_some_and(|pid| pid == std::process::id().to_string())
             && get("application.name").as_deref() == Some(crate::APP_NAME);
-        if binary.is_empty() || own {
+        if own {
             continue;
         }
         let path = get("application.process.id")
@@ -306,14 +321,17 @@ pub fn app_streams(sink_index: u32) -> Result<Vec<AppStream>, PactlError> {
             index,
             pid: get("application.process.id").and_then(|p| p.parse().ok()),
             app: PlayingApp {
-                display_name: get("application.name").unwrap_or_else(|| binary.clone()),
+                display_name: get("application.name")
+                    .or_else(|| get("media.name"))
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| binary.clone()),
                 id: binary,
                 path,
                 active: !s["corked"].as_bool().unwrap_or(false),
             },
         });
     }
-    Ok(out)
+    out
 }
 
 /// Apps playing to the Open Surround sink.
@@ -327,6 +345,31 @@ pub fn playing_apps(sink_index: u32) -> Result<Vec<PlayingApp>, PactlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_stream_on_our_sink_is_listed() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[
+            {"index": 10, "sink": 5, "corked": false, "properties": {
+                "application.name": "Firefox", "application.process.binary": "firefox",
+                "application.process.id": "4242"}},
+            {"index": 11, "sink": 5, "corked": false, "properties": {
+                "node.name": "spotifast-eq", "media.name": "Spotifast output",
+                "media.class": "Stream/Output/Audio"}},
+            {"index": 12, "sink": 5, "corked": true, "properties": {}},
+            {"index": 13, "sink": 7, "corked": false, "properties": {
+                "application.name": "Elsewhere"}}
+        ]"#,
+        )
+        .expect("json");
+        let s = parse_app_streams(&v, 5);
+        assert_eq!(s.len(), 3, "streams on other sinks are skipped");
+        assert_eq!((s[0].app.id.as_str(), s[0].pid), ("firefox", Some(4242)));
+        assert_eq!(s[1].app.id, "spotifast-eq");
+        assert_eq!(s[1].app.display_name, "Spotifast output");
+        assert_eq!(s[2].app.id, "stream-12");
+        assert!(!s[2].app.active);
+    }
 
     #[test]
     fn parses_sample_specs() {

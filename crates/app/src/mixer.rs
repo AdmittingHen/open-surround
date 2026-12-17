@@ -69,6 +69,8 @@ struct Live {
     /// Monitor it sounds from and the placement sent to its engine.
     screen: Option<String>,
     placement: Option<Placement>,
+    /// When its stream disappeared (kept briefly so its last audio plays).
+    gone_since: Option<std::time::Instant>,
     _handle: Handle,
 }
 
@@ -182,13 +184,19 @@ impl Mixer {
                 while !t_stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let streams = source.streams();
                     let Ok(mut sh) = t_shared.lock() else { break };
-                    // Gone streams.
-                    let gone: Vec<AppKey> = sh
-                        .live
-                        .keys()
-                        .copied()
-                        .filter(|k| streams.iter().all(|s| s.key != *k))
-                        .collect();
+                    // Gone streams: let what is still queued play out first.
+                    let mut gone = Vec::new();
+                    for (k, l) in &mut sh.live {
+                        if streams.iter().any(|s| s.key == *k) {
+                            l.gone_since = None;
+                            continue;
+                        }
+                        l.app.active = false;
+                        let since = *l.gone_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= Duration::from_millis(500) {
+                            gone.push(*k);
+                        }
+                    }
                     for k in gone {
                         t_ctl.remove_app(k);
                         sh.live.remove(&k);
@@ -224,6 +232,7 @@ impl Mixer {
                                 pid: st.pid,
                                 screen,
                                 placement,
+                                gone_since: None,
                                 _handle: handle,
                             },
                         );
@@ -346,7 +355,7 @@ impl Mixer {
                 MixerRow {
                     id: id.clone(),
                     name: name.clone(),
-                    playing: !streams.is_empty(),
+                    playing: streams.iter().any(|(_, l)| l.gone_since.is_none()),
                     peak,
                     layout,
                     profile: profile_name(&sh.settings, &self.known, &app),

@@ -111,10 +111,40 @@ jobs:
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p open-surround --test live_mixer -- --nocapture
+      - name: App captures end with their stream (no fallback to the microphone)
+        env:
+          OPENSURROUND_LIVE_PULSE: "1"
+        run: cargo test -p platform-linux --test live_capture_end -- --nocapture
       - name: Round trip through the cpal stream pair (Windows/macOS code path, via ALSA)
         env:
           OPENSURROUND_LIVE_CPAL: "1"
         run: cargo test -p platform-cpal --test live_cpal -- --nocapture
+
+  linux-live-pipewire:
+    name: Live audio (PipeWire)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install PipeWire with its PulseAudio layer
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libpulse-dev pipewire pipewire-pulse wireplumber pulseaudio-utils dbus dbus-user-session libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev pkg-config
+          # No bluetooth/logind on a runner: WirePlumber would quit.
+          mkdir -p ~/.config/wireplumber/bluetooth.lua.d ~/.config/wireplumber/wireplumber.conf.d
+          echo 'bluez_monitor.enabled = false' > ~/.config/wireplumber/bluetooth.lua.d/80-off.lua
+          printf 'wireplumber.profiles = { main = { monitor.bluez = disabled, monitor.bluez-midi = disabled, support.logind = disabled } }\n' > ~/.config/wireplumber/wireplumber.conf.d/80-off.conf
+      - name: App captures end with their stream (no fallback to the microphone)
+        env:
+          OPENSURROUND_LIVE_PULSE: "1"
+        run: |
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          cat > /tmp/run.sh <<'SH'
+          pipewire & sleep 1; wireplumber & pipewire-pulse & sleep 3
+          pactl info
+          cargo test -p platform-linux --test live_capture_end -- --nocapture
+          SH
+          dbus-run-session -- sh /tmp/run.sh
 
   licenses:
     name: License & advisory check

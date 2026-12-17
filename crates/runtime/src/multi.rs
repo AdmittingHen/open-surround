@@ -130,7 +130,18 @@ struct AppChannel {
     block_in: Vec<f32>,
     block_out: Vec<f32>,
     slot: usize,
+    /// Enough audio queued to play smoothly. Captures arrive in bursts;
+    /// playing a block that is only partly there leaves a gap in every
+    /// block (a harsh buzz), so an app waits until a few blocks are
+    /// queued, and after running dry waits again.
+    primed: bool,
+    /// Blocks spent waiting with some audio queued (a short sound or the
+    /// end of a stream is played once it has waited long enough).
+    waited: usize,
 }
+
+/// Blocks queued before an app starts (or restarts after running dry).
+const PRIME_BLOCKS: usize = 3;
 
 enum Job {
     Add {
@@ -234,6 +245,8 @@ impl MultiHost {
                                 block_in: vec![0.0; wb * DEVICE_CHANNELS],
                                 block_out: vec![0.0; wb * ch],
                                 slot: 0,
+                                primed: false,
+                                waited: 0,
                             });
                             send(Command::Add(app), &mut cmd_tx);
                         }
@@ -475,8 +488,32 @@ fn audio_thread(
                 }
                 status.add_adjustment();
             }
-            let n = a.input.slots().min(need) / DEVICE_CHANNELS * DEVICE_CHANNELS;
-            if let Ok(chunk) = a.input.read_chunk(n) {
+            let avail = a.input.slots() / DEVICE_CHANNELS * DEVICE_CHANNELS;
+            // Whole blocks only, never a partly filled one, except the last
+            // bit of a sound once nothing more has come for a while.
+            let n = if avail >= need
+                && (a.primed || avail >= PRIME_BLOCKS * need || a.waited >= PRIME_BLOCKS)
+            {
+                a.primed = true;
+                a.waited = 0;
+                need
+            } else if avail > 0 && a.waited >= PRIME_BLOCKS {
+                a.primed = false;
+                a.waited = 0;
+                avail
+            } else {
+                if a.primed {
+                    a.primed = false;
+                    status.add_xrun();
+                }
+                if avail > 0 {
+                    a.waited += 1;
+                }
+                0
+            };
+            if n > 0
+                && let Ok(chunk) = a.input.read_chunk(n)
+            {
                 let (x, y) = chunk.as_slices();
                 a.block_in[..x.len()].copy_from_slice(x);
                 a.block_in[x.len()..x.len() + y.len()].copy_from_slice(y);
