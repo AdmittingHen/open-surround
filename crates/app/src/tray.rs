@@ -50,7 +50,7 @@ impl ksni::Tray for LinuxTray {
     }
 
     fn title(&self) -> String {
-        "Open Surround".into()
+        crate::APP_NAME.into()
     }
 
     fn icon_name(&self) -> String {
@@ -59,7 +59,7 @@ impl ksni::Tray for LinuxTray {
 
     fn tool_tip(&self) -> ksni::ToolTip {
         ksni::ToolTip {
-            title: "Open Surround is running".into(),
+            title: format!("{} is running", crate::APP_NAME),
             ..Default::default()
         }
     }
@@ -72,7 +72,7 @@ impl ksni::Tray for LinuxTray {
         use ksni::menu::StandardItem;
         vec![
             StandardItem {
-                label: "Open Open Surround".into(),
+                label: format!("Open {}", crate::APP_NAME),
                 activate: Box::new(|t: &mut Self| t.queue.push(TrayEvent::Open)),
                 ..Default::default()
             }
@@ -150,7 +150,7 @@ mod native {
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
     pub fn start(queue: TrayQueue) -> Option<Tray> {
-        let open = MenuItem::new("Open Open Surround", true, None);
+        let open = MenuItem::new(format!("Open {}", crate::APP_NAME), true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         menu.append(&open).ok()?;
@@ -159,7 +159,7 @@ mod native {
         let icon = Icon::from_rgba(super::icon_rgba(32), 32, 32).ok()?;
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("Open Surround is running")
+            .with_tooltip(format!("{} is running", crate::APP_NAME))
             .with_icon(icon)
             .with_menu_on_left_click(cfg!(target_os = "macos"))
             .build()

@@ -70,6 +70,8 @@ chmod +x "$APPDIR/AppRun"
 
 # 4. Pack.
 mkdir -p "$OUT"
-DEST="$OUT/Open-Surround-$VERSION-$ARCH.AppImage"
+NAME="Open-Surround"
+[ "${OPENSURROUND_CHANNEL:-}" = beta ] && NAME="Open-Surround-Beta"
+DEST="$OUT/$NAME-$VERSION-$ARCH.AppImage"
 ARCH="$ARCH" "$TOOL" --no-appstream "$APPDIR" "$DEST"
 echo "Built $DEST"

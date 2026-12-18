@@ -14,7 +14,9 @@ Download from the [Releases](https://github.com/AdmittingHen/open-surround/relea
 | macOS 15+ | `…-macOS.dmg` (contains the `.pkg`) | Right-click → Open the first time (unsigned). Choose **Open Surround** as the output in System Settings → Sound |
 | Linux | `.deb`, `.rpm`, `.flatpak`, `.AppImage`, tarball, or `packaging/linux/arch/PKGBUILD` | Start the app; choose **Open Surround** as the output (or use the button on the Device screen) |
 
-**Beta:** the `beta` branch gets newer builds first. Its installers are on the rolling [beta pre-release](https://github.com/AdmittingHen/open-surround/releases/tag/beta); on Arch use `packaging/linux/arch-beta/PKGBUILD` (`open-surround-beta-git`). Installers from `main` stay as the stable builds.
+**Beta:** the `beta` branch gets newer builds first. Its installers are on the rolling [beta pre-release](https://github.com/AdmittingHen/open-surround/releases/tag/beta); on Arch use `packaging/linux/arch-beta/PKGBUILD` (`open-surround-beta`). Installers from `main` stay as the stable builds.
+
+The beta installs as **Open Surround Beta** everywhere: the app, menu entry, Apps list and packages (`open-surround-beta` deb/rpm/Arch, `Open-Surround-Beta-…` AppImage, Windows and macOS installers, Flatpak branch `beta`). It shares settings with the regular version. On Linux and Windows installing one replaces the other, since they share the audio device; on macOS and Flatpak the two can sit side by side, but run only one at a time.
 
 Open Surround is **not** Dolby Atmos and does not decode Dolby or DTS bitstreams. It spatializes decoded multichannel audio sent to its virtual output device.
 

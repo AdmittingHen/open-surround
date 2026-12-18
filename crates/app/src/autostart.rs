@@ -9,7 +9,7 @@ fn launcher() -> Result<auto_launch::AutoLaunch, String> {
     if let Some(id) = std::env::var_os("FLATPAK_ID") {
         let id = id.to_string_lossy().into_owned();
         return AutoLaunchBuilder::new()
-            .set_app_name("Open Surround")
+            .set_app_name(crate::APP_NAME)
             .set_app_path("/usr/bin/flatpak")
             .set_args(&["run", id.as_str(), "--minimized"])
             .build()
@@ -17,7 +17,7 @@ fn launcher() -> Result<auto_launch::AutoLaunch, String> {
     }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     AutoLaunchBuilder::new()
-        .set_app_name("Open Surround")
+        .set_app_name(crate::APP_NAME)
         .set_app_path(&exe.to_string_lossy())
         .set_args(&["--minimized"])
         .build()

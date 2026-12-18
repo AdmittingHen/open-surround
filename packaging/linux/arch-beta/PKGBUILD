@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Arch Linux package for Open Surround (plan 18), built from the latest
-# code on the beta branch. Usage, from this folder:  makepkg -si
+# code on the beta branch; shows up as "Open Surround Beta".
+# Usage, from this folder:  makepkg -si
 # (Replaces open-surround-git; switch back by installing that one.)
-pkgname=open-surround-beta-git
+pkgname=open-surround-beta
 _name=open-surround
 pkgver=0.1.0.r0.g0000000
 pkgrel=1
@@ -14,7 +15,8 @@ depends=('libpulse' 'libxkbcommon' 'wayland' 'libx11' 'hicolor-icon-theme')
 optdepends=('pipewire-pulse: PipeWire sound server' 'pulseaudio: PulseAudio sound server')
 makedepends=('git' 'cargo' 'python')
 provides=("$_name")
-conflicts=("$_name" "$_name-git")
+conflicts=("$_name" "$_name-git" "$_name-beta-git")
+replaces=("$_name-beta-git")
 source=("$_name::git+$url.git#branch=beta")
 sha256sums=('SKIP')
 
@@ -29,11 +31,12 @@ prepare() {
   cd "$_name"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+  packaging/linux/beta.sh
 }
 
 build() {
   cd "$_name"
-  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
+  export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target OPENSURROUND_CHANNEL=beta
   cargo build --frozen --release -p open-surround
   python packaging/icon.py target/icons 32 48 64 128 256
 }

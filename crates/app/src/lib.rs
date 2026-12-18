@@ -30,7 +30,16 @@ use crate::tray::{Tray, TrayEvent, TrayQueue};
 
 /// App ID used on every platform (plan section 2). Never change after release.
 pub const APP_ID: &str = "org.bennas.opensurround";
+/// The name people see. Beta builds (`OPENSURROUND_CHANNEL=beta`) say so.
+#[cfg(not(beta_channel))]
 pub const APP_NAME: &str = "Open Surround";
+#[cfg(beta_channel)]
+pub const APP_NAME: &str = "Open Surround Beta";
+/// Version as shown in the app ("0.1.0", or "0.1.0 beta").
+#[cfg(not(beta_channel))]
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(beta_channel)]
+pub const APP_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " beta");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Screen {

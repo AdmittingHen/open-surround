@@ -712,3 +712,11 @@ fn mono_on_a_screen_and_bypass_switches() {
     app.screen = Screen::Mixer;
     capture(&app, "screen-mixer-bypass");
 }
+
+/// Beta builds (OPENSURROUND_CHANNEL=beta) are named as such.
+#[test]
+fn channel_name() {
+    let beta = option_env!("OPENSURROUND_CHANNEL").is_some_and(|c| c.eq_ignore_ascii_case("beta"));
+    assert_eq!(open_surround::APP_NAME.ends_with(" Beta"), beta);
+    assert_eq!(open_surround::APP_VERSION.ends_with(" beta"), beta);
+}

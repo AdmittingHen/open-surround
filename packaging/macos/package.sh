@@ -6,17 +6,40 @@
 # right-click → Open, as the README explains.
 #
 # usage: package.sh VERSION APP_BINARY DRIVER_DIR OUT_DIR
+# With OPENSURROUND_CHANNEL=beta it builds "Open Surround Beta.app"
+# (bundle id org.bennas.opensurround.beta), which installs next to the
+# regular app and shares its audio driver and settings.
 set -euo pipefail
 VERSION="$1"; BIN="$2"; DRIVER="$3/OpenSurround.driver"; OUT="$4"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-APP="$WORK/app-root/Open Surround.app"
+if [ "${OPENSURROUND_CHANNEL:-}" = beta ]; then
+  NAME="Open Surround Beta"; ID="org.bennas.opensurround.beta"; FILE="Open-Surround-Beta"
+else
+  NAME="Open Surround"; ID="org.bennas.opensurround"; FILE="Open-Surround"
+fi
+# Names in the template files, for this channel.
+rename() {
+  sed -e "s/@VERSION@/$VERSION/g" \
+      -e "s/Open Surround\.app/$NAME.app/g" \
+      -e "s/<string>Open Surround<\/string>/<string>$NAME<\/string>/g" \
+      -e "s/org\.bennas\.opensurround\([\"<]\)/$ID\1/g" \
+      -e "s/--forget org\.bennas\.opensurround /--forget $ID /" \
+      -e "s/removes Open Surround and/removes $NAME and/" \
+      -e "s/<title>Open Surround /<title>$NAME /" \
+      -e "s/title=\"Open Surround\"/title=\"$NAME\"/" \
+      -e "s/tell application \"Open Surround\"/tell application \"$NAME\"/" \
+      -e "s/LaunchAgents\/Open Surround\.plist/LaunchAgents\/$NAME.plist/" \
+      "$1"
+}
+
+APP="$WORK/app-root/$NAME.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/open-surround"
 chmod +x "$APP/Contents/MacOS/open-surround"
-sed "s/@VERSION@/$VERSION/g" "$HERE/Info.plist" > "$APP/Contents/Info.plist"
+rename "$HERE/Info.plist" > "$APP/Contents/Info.plist"
 
 # Icon.
 python3 "$HERE/../icon.py" "$WORK/icons" 16 32 64 128 256 512 1024
@@ -34,28 +57,28 @@ codesign --force --deep --sign - "$APP"
 mkdir -p "$WORK/driver-root"
 cp -R "$DRIVER" "$WORK/driver-root/"
 pkgbuild --root "$WORK/app-root" --install-location /Applications \
-  --identifier org.bennas.opensurround --version "$VERSION" \
+  --identifier "$ID" --version "$VERSION" \
   "$WORK/app.pkg"
 pkgbuild --root "$WORK/driver-root" --install-location /Library/Audio/Plug-Ins/HAL \
   --identifier org.bennas.opensurround.driver --version "$VERSION" \
   --scripts "$HERE/scripts" \
   "$WORK/driver.pkg"
 
-sed "s/@VERSION@/$VERSION/g" "$HERE/distribution.xml" > "$WORK/distribution.xml"
+rename "$HERE/distribution.xml" > "$WORK/distribution.xml"
 mkdir -p "$WORK/resources"
 cp "$HERE/welcome.html" "$WORK/resources/"
 cp "$HERE/../../LICENSE" "$WORK/resources/LICENSE.txt"
 mkdir -p "$OUT"
-PKG="$OUT/Open-Surround-$VERSION-macOS.pkg"
+PKG="$OUT/$FILE-$VERSION-macOS.pkg"
 productbuild --distribution "$WORK/distribution.xml" --package-path "$WORK" \
   --resources "$WORK/resources" "$PKG"
 
 # Disk image: installer + uninstaller + read-me.
 mkdir -p "$WORK/dmg"
-cp "$PKG" "$WORK/dmg/Install Open Surround.pkg"
-cp "$HERE/uninstall.command" "$WORK/dmg/Uninstall Open Surround.command"
-chmod +x "$WORK/dmg/Uninstall Open Surround.command"
+cp "$PKG" "$WORK/dmg/Install $NAME.pkg"
+rename "$HERE/uninstall.command" > "$WORK/dmg/Uninstall $NAME.command"
+chmod +x "$WORK/dmg/Uninstall $NAME.command"
 cp "$HERE/README-macOS.txt" "$WORK/dmg/Read Me.txt"
-hdiutil create -volname "Open Surround $VERSION" -srcfolder "$WORK/dmg" \
-  -ov -format UDZO "$OUT/Open-Surround-$VERSION-macOS.dmg" >/dev/null
-echo "Built $PKG and $OUT/Open-Surround-$VERSION-macOS.dmg"
+hdiutil create -volname "$NAME $VERSION" -srcfolder "$WORK/dmg" \
+  -ov -format UDZO "$OUT/$FILE-$VERSION-macOS.dmg" >/dev/null
+echo "Built $PKG and $OUT/$FILE-$VERSION-macOS.dmg"

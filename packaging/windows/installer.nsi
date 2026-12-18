@@ -1,6 +1,8 @@
 ; SPDX-License-Identifier: AGPL-3.0-only
 ; Open Surround installer for Windows 10/11 (plan 18). Build with:
 ;   makensis /DVERSION=0.1.0 /DSRC=path\to\staging /DOUT=path\to\Open-Surround-0.1.0-Windows-Setup.exe installer.nsi
+; Add /DBETA for the beta channel: "Open Surround Beta", its own folder and
+; Apps entry, and it removes the regular version first (they share the APO).
 ; Unsigned: SmartScreen may warn ("More info" → "Run anyway").
 
 Unicode true
@@ -10,14 +12,23 @@ Unicode true
 !ifndef VERSION
   !define VERSION "0.0.0"
 !endif
-!define APP "Open Surround"
 !define EXE "open-surround.exe"
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenSurround"
+!define UNINST_ROOT "Software\Microsoft\Windows\CurrentVersion\Uninstall"
+!ifdef BETA
+  !define APP "Open Surround Beta"
+  !define KEY "OpenSurroundBeta"
+  !define OTHER_KEY "OpenSurround"
+!else
+  !define APP "Open Surround"
+  !define KEY "OpenSurround"
+  !define OTHER_KEY "OpenSurroundBeta"
+!endif
+!define UNINST_KEY "${UNINST_ROOT}\${KEY}"
 
 Name "${APP} ${VERSION}"
 OutFile "${OUT}"
 InstallDir "$PROGRAMFILES64\${APP}"
-InstallDirRegKey HKLM "Software\OpenSurround" "InstallDir"
+InstallDirRegKey HKLM "Software\${KEY}" "InstallDir"
 RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 BrandingText "${APP} ${VERSION} — free software, no warranty"
@@ -48,10 +59,20 @@ VIAddVersionKey "LegalCopyright" "GNU AGPL v3.0"
 
 Function .onInit
   ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "Open Surround needs 64-bit Windows 10 or 11."
+    MessageBox MB_ICONSTOP "${APP} needs 64-bit Windows 10 or 11."
     Abort
   ${EndIf}
   SetRegView 64
+  ; The regular and beta versions share the audio engine, so only one is
+  ; installed at a time: remove the other one first.
+  ReadRegStr $0 HKLM "Software\${OTHER_KEY}" "InstallDir"
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\Uninstall.exe"
+    nsExec::Exec 'taskkill /IM ${EXE} /F'
+    ExecWait '"$0\Uninstall.exe" /S _?=$0'
+    Delete "$0\Uninstall.exe"
+    RMDir "$0"
+  ${EndIf}
 FunctionEnd
 
 Section "Install"
@@ -74,7 +95,7 @@ Section "Install"
   CreateShortcut "$SMPROGRAMS\${APP}\${APP}.lnk" "$INSTDIR\${EXE}" "" "$INSTDIR\open-surround.ico"
   CreateShortcut "$SMPROGRAMS\${APP}\Uninstall ${APP}.lnk" "$INSTDIR\Uninstall.exe"
 
-  WriteRegStr HKLM "Software\OpenSurround" "InstallDir" "$INSTDIR"
+  WriteRegStr HKLM "Software\${KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayName" "${APP}"
   WriteRegStr HKLM "${UNINST_KEY}" "DisplayVersion" "${VERSION}"
   WriteRegStr HKLM "${UNINST_KEY}" "Publisher" "Open Surround project"
@@ -95,7 +116,7 @@ Section "Uninstall"
   ; Advanced mode: remove the driver if it was installed.
   nsExec::Exec '"$INSTDIR\opensurround-direct.exe" driver-uninstall'
   ; Start-at-login entry the app adds for the current user.
-  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Open Surround"
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP}"
   Delete "$INSTDIR\${EXE}"
   Delete "$INSTDIR\opensurround-direct.exe"
   Delete "$INSTDIR\opensurround_apo.dll"
@@ -110,5 +131,5 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\${APP}\Uninstall ${APP}.lnk"
   RMDir "$SMPROGRAMS\${APP}"
   DeleteRegKey HKLM "${UNINST_KEY}"
-  DeleteRegKey HKLM "Software\OpenSurround"
+  DeleteRegKey HKLM "Software\${KEY}"
 SectionEnd

@@ -13,7 +13,7 @@ depends=('libpulse' 'libxkbcommon' 'wayland' 'libx11' 'hicolor-icon-theme')
 optdepends=('pipewire-pulse: PipeWire sound server' 'pulseaudio: PulseAudio sound server')
 makedepends=('git' 'cargo' 'python')
 provides=("$_name")
-conflicts=("$_name" "$_name-beta-git")
+conflicts=("$_name" "$_name-beta" "$_name-beta-git")
 source=("$_name::git+$url.git#branch=main")
 sha256sums=('SKIP')
 

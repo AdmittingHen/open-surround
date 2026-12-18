@@ -2704,7 +2704,7 @@ fn settings(app: &App) -> Element<'_, Message> {
         section(
             "About",
             column![
-                text(format!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"))),
+                text(format!("{APP_NAME} {}", crate::APP_VERSION)),
                 text("Free software under the GNU Affero General Public License v3.0. It comes with absolutely no warranty.").size(13),
                 text("Open Surround is not Dolby Atmos and does not decode Dolby or DTS bitstreams.").size(13),
                 text("Third-party components and their licenses are listed in THIRD_PARTY_NOTICES.md.").size(13),

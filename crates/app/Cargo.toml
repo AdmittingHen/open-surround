@@ -72,6 +72,7 @@ section = "sound"
 priority = "optional"
 depends = "$auto, pulseaudio-utils | pipewire-pulse"
 recommends = "pipewire-pulse | pulseaudio"
+conflicts = "open-surround-beta"
 assets = [
     ["target/release/open-surround", "usr/bin/", "755"],
     ["../../packaging/linux/org.bennas.opensurround.desktop", "usr/share/applications/", "644"],
@@ -83,6 +84,14 @@ assets = [
     ["../../target/icons/icon-32.png", "usr/share/icons/hicolor/32x32/apps/org.bennas.opensurround.png", "644"],
     ["../../THIRD_PARTY_NOTICES.md", "usr/share/doc/open-surround/", "644"],
 ]
+
+# Beta channel (cargo deb --variant beta): package open-surround-beta, which
+# replaces the regular one (they install the same files).
+[package.metadata.deb.variants.beta]
+name = "open-surround-beta"
+conflicts = "open-surround"
+replaces = "open-surround"
+provides = "open-surround"
 
 [package.metadata.generate-rpm]
 name = "open-surround"
@@ -103,3 +112,13 @@ assets = [
 
 [package.metadata.generate-rpm.requires]
 "/usr/bin/pactl" = "*"
+
+[package.metadata.generate-rpm.conflicts]
+open-surround-beta = "*"
+
+# Beta channel (cargo generate-rpm --variant beta): package open-surround-beta.
+[package.metadata.generate-rpm.variants.beta]
+name = "open-surround-beta"
+
+[package.metadata.generate-rpm.variants.beta.conflicts]
+open-surround = "*"

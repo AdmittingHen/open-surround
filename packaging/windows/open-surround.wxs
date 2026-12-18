@@ -1,16 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: AGPL-3.0-only
      Open Surround MSI (plan 18), WiX v5:
-       wix build -arch x64 -d Version=0.1.0 -d Src=staging -o Open-Surround.msi open-surround.wxs -->
+       wix build -arch x64 -d Version=0.1.0 -d Src=staging -o Open-Surround.msi open-surround.wxs
+     Add -d Channel=beta for "Open Surround Beta". Both share one UpgradeCode,
+     so installing either replaces the other (they share the audio engine). -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="Open Surround"
+  <?ifndef Channel ?>
+    <?define Channel = stable ?>
+  <?endif?>
+  <?if $(Channel) = "beta" ?>
+    <?define AppName = "Open Surround Beta" ?>
+  <?else?>
+    <?define AppName = "Open Surround" ?>
+  <?endif?>
+  <Package Name="$(AppName)"
            Manufacturer="Open Surround project"
            Version="$(Version)"
            UpgradeCode="5E0B8A3C-2D7F-4A9B-8C61-3F0D9E4A7B25"
            Scope="perMachine"
            Compressed="yes">
     <SummaryInformation Description="Open Surround — spatial audio for headphones and speakers" />
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Open Surround is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Open Surround is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="AppIcon" SourceFile="$(Src)\open-surround.ico" />
@@ -19,14 +29,14 @@
     <Property Id="ARPNOMODIFY" Value="1" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="Open Surround">
+      <Directory Id="INSTALLFOLDER" Name="$(AppName)">
         <Component Id="App" Bitness="always64">
           <File Id="AppExe" Source="$(Src)\open-surround.exe" KeyPath="yes">
-            <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="Open Surround"
+            <Shortcut Id="StartMenu" Directory="ProgramMenuFolder" Name="$(AppName)"
                       WorkingDirectory="INSTALLFOLDER" Icon="AppIcon" Advertise="yes" />
           </File>
           <!-- Remove the per-user start-at-login entry the app creates. -->
-          <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Open Surround" />
+          <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="$(AppName)" />
         </Component>
         <Component Id="DirectHelper" Bitness="always64">
           <File Id="DirectExe" Source="$(Src)\opensurround-direct.exe" KeyPath="yes" />
@@ -64,7 +74,7 @@
       <Custom Action="DriverUninstall" After="DirectUnregister" Condition="REMOVE=&quot;ALL&quot;" />
     </InstallExecuteSequence>
 
-    <Feature Id="Main" Title="Open Surround">
+    <Feature Id="Main" Title="$(AppName)">
       <ComponentRef Id="App" />
       <ComponentRef Id="DirectHelper" />
       <ComponentRef Id="DirectApo" />
