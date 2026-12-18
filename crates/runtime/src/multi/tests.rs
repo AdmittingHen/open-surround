@@ -378,3 +378,64 @@ fn idle_apps_are_skipped_and_resume() {
         "the app played again after being idle"
     );
 }
+
+/// Pass-through apps still report what they play (for the per-app
+/// notices), and an app can be stopped until its format changes.
+#[test]
+fn pass_through_apps_report_their_layout() {
+    // App 2 is fed as it plays (identical left and right: dual mono).
+    let (feed, dual_mono) = rtrb::RingBuffer::<f32>::new(48_000 * DEVICE_CHANNELS);
+    let ctl = MultiHost::spawn(
+        Box::new(Bursty {
+            out: Arc::new(Mutex::new(Vec::new())),
+            left: 100_000,
+            feed,
+            n: 0,
+            go: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }),
+        cfg(),
+    );
+    let pass = Mix {
+        volume: 1.0,
+        passthrough: true,
+    };
+    ctl.add_app(1, app_input(40_000, 0.5), builder(), pass);
+    ctl.add_app(2, dual_mono, builder(), pass);
+    ctl.add_app(3, app_input(40_000, 0.5), builder(), Mix::default());
+    let mut snap = Vec::new();
+    // Mono is reported after 2 s of it.
+    for _ in 0..2000 {
+        std::thread::sleep(Duration::from_millis(5));
+        snap = ctl.apps().snapshot();
+        if snap.len() == 3
+            && snap.iter().all(|m| m.layout.is_some())
+            && snap.iter().any(|m| m.key == 2 && m.mono)
+        {
+            break;
+        }
+    }
+    let get = |k| *snap.iter().find(|m| m.key == k).expect("app");
+    assert_eq!(get(1).layout, Some(Layout::Stereo));
+    assert!(!get(1).mono, "stereo on pass-through");
+    assert!(get(2).mono, "dual mono on pass-through is detected");
+    assert!(!get(3).stopped);
+    ctl.stop_until_format_changes(3);
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(5));
+        if ctl
+            .apps()
+            .snapshot()
+            .iter()
+            .any(|m| m.key == 3 && m.stopped)
+        {
+            break;
+        }
+    }
+    assert!(
+        ctl.apps()
+            .snapshot()
+            .iter()
+            .any(|m| m.key == 3 && m.stopped),
+        "stopped until its format changes"
+    );
+}

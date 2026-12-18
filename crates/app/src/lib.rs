@@ -47,6 +47,54 @@ pub enum Screen {
     Settings,
 }
 
+/// A problem with one app's audio, shown as a notice naming the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AppIssue {
+    /// Its audio can't be captured.
+    CaptureFailed,
+    /// Mono content (not on pass-through): passes through unprocessed.
+    Mono,
+    /// On pass-through but playing stereo or more: processing would help.
+    PassthroughImprovable,
+    /// A channel pattern that isn't a standard layout.
+    Nonstandard,
+    /// Stopped until its format changes.
+    Stopped,
+}
+
+/// Every app notice to show now (dismissed ones included; the caller
+/// filters).
+pub fn app_issues(app: &App) -> Vec<(&mixer::MixerRow, AppIssue)> {
+    let mut out = Vec::new();
+    if !app.per_app {
+        return out;
+    }
+    for r in &app.mixer_rows {
+        if r.error.is_some() {
+            out.push((r, AppIssue::CaptureFailed));
+            continue;
+        }
+        if !r.playing {
+            continue;
+        }
+        let passthrough = app.settings.app_mix(&r.id).passthrough || !app.settings.enabled;
+        if r.stopped {
+            out.push((r, AppIssue::Stopped));
+        } else if passthrough {
+            // Mono on pass-through is fine; anything else could sound
+            // better processed.
+            if !r.mono && r.layout.is_some() && app.settings.enabled {
+                out.push((r, AppIssue::PassthroughImprovable));
+            }
+        } else if r.mono {
+            out.push((r, AppIssue::Mono));
+        } else if r.nonstandard {
+            out.push((r, AppIssue::Nonstandard));
+        }
+    }
+    out
+}
+
 impl Screen {
     pub const ALL: [Screen; 10] = [
         Screen::Home,
@@ -148,6 +196,9 @@ pub enum Message {
     MonitorRemove(String),
     MonitorSize(String, f32, f32),
     MonitorsReset,
+    // Per-app notices
+    DismissAppIssue(String, AppIssue),
+    StopAppUntilFormatChanges(String),
     // Profiles
     ProfileSelect(usize),
     ProfileNew,
@@ -277,6 +328,10 @@ pub struct App {
     pub restarting: bool,
     pub import_preview: Option<PresetFile>,
     pub nonstandard_dismissed: bool,
+    /// Per-app mixing is running (errors are shown per app).
+    pub per_app: bool,
+    /// Per-app notices dismissed until the condition ends.
+    pub dismissed_issues: std::collections::HashSet<(String, AppIssue)>,
     pub upmix_prevented: bool,
     pub autostart_enabled: bool,
     store: Option<Store>,
@@ -352,6 +407,8 @@ impl App {
             profile_name_buffer: first_profile,
             mixer_rows: Vec::new(),
             mixer_note: None,
+            per_app: false,
+            dismissed_issues: std::collections::HashSet::new(),
             windows: None,
             window_status: platform::WindowStatus::ManualOnly,
             detected: Vec::new(),
@@ -760,6 +817,16 @@ impl App {
                 self.changed();
             }
             Message::DismissNonstandard => self.nonstandard_dismissed = true,
+            Message::DismissAppIssue(id, issue) => {
+                self.dismissed_issues.insert((id, issue));
+            }
+            Message::StopAppUntilFormatChanges(id) => {
+                self.dismissed_issues
+                    .insert((id.clone(), AppIssue::Nonstandard));
+                if let Some(m) = self.running.as_ref().and_then(Running::mixer) {
+                    m.stop_until_format_changes(&id);
+                }
+            }
             Message::StopUntilFormatChanges => {
                 self.nonstandard_dismissed = true;
                 if let Some(c) = self.running.as_mut().and_then(|r| r.single()) {
@@ -1366,6 +1433,12 @@ impl App {
             && self.ticks.is_multiple_of(3)
         {
             self.mixer_rows = m.rows();
+            // A dismissed notice comes back if its problem ends and recurs.
+            let active: std::collections::HashSet<(String, AppIssue)> = app_issues(self)
+                .into_iter()
+                .map(|(r, i)| (r.id.clone(), i))
+                .collect();
+            self.dismissed_issues.retain(|k| active.contains(k));
         }
         // About once a second either way (the tick is slower in the tray).
         let second = if self.window.is_some() { 10 } else { 2 };

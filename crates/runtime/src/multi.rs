@@ -41,6 +41,8 @@ pub struct AppStatus {
     peak: [AtomicU32; MAX_APPS],
     layout: [AtomicU8; MAX_APPS],
     mono: [AtomicBool; MAX_APPS],
+    nonstandard: [AtomicBool; MAX_APPS],
+    stopped: [AtomicBool; MAX_APPS],
 }
 
 impl Default for AppStatus {
@@ -50,6 +52,8 @@ impl Default for AppStatus {
             peak: std::array::from_fn(|_| AtomicU32::new(0)),
             layout: std::array::from_fn(|_| AtomicU8::new(NO_LAYOUT)),
             mono: std::array::from_fn(|_| AtomicBool::new(false)),
+            nonstandard: std::array::from_fn(|_| AtomicBool::new(false)),
+            stopped: std::array::from_fn(|_| AtomicBool::new(false)),
         }
     }
 }
@@ -61,7 +65,12 @@ pub struct AppMeter {
     /// Output peak after volume (linear).
     pub peak: f32,
     pub layout: Option<Layout>,
+    /// Mono or dual-mono content (also detected on pass-through apps).
     pub mono: bool,
+    /// A channel pattern that isn't a standard layout (played as `layout`).
+    pub nonstandard: bool,
+    /// Stopped until its audio format changes.
+    pub stopped: bool,
 }
 
 impl AppStatus {
@@ -76,6 +85,8 @@ impl AppStatus {
                         .get(usize::from(self.layout[i].load(Ordering::Relaxed)))
                         .copied(),
                     mono: self.mono[i].load(Ordering::Relaxed),
+                    nonstandard: self.nonstandard[i].load(Ordering::Relaxed),
+                    stopped: self.stopped[i].load(Ordering::Relaxed),
                 })
             })
             .collect()
@@ -109,6 +120,7 @@ enum Command {
     Engine(AppKey, Box<Engine>),
     Placement(AppKey, Option<(Placement, [EarFilters; 2])>),
     Enabled(bool),
+    StopUntilFormatChanges(AppKey),
 }
 
 /// Things the audio thread hands back for dropping (held only to be
@@ -130,6 +142,11 @@ struct AppChannel {
     block_in: Vec<f32>,
     block_out: Vec<f32>,
     slot: usize,
+    /// Layout detection for apps not run through their engine
+    /// (pass-through), so they still report what they play.
+    detector: layout_detect::LayoutDetector,
+    /// Channels last seen active (for "stop until the format changes").
+    last_active: layout_detect::ChannelSet,
     /// Enough audio queued to play smoothly. Captures arrive in bursts;
     /// playing a block that is only partly there leaves a gap in every
     /// block (a harsh buzz), so an app waits until a few blocks are
@@ -214,7 +231,7 @@ impl MultiHost {
 
         // Worker: builds engines/filters, forwards commands, drops garbage.
         let w_running = running.clone();
-        let (wb, woc) = (cfg.block, cfg.output_layout.len().max(1));
+        let (wb, woc, wrate) = (cfg.block, cfg.output_layout.len().max(1), cfg.sample_rate);
         let worker = std::thread::Builder::new()
             .name("opensurround-mix-worker".into())
             .spawn(move || {
@@ -256,6 +273,11 @@ impl MultiHost {
                                 block_in: vec![0.0; wb * DEVICE_CHANNELS],
                                 block_out: vec![0.0; wb * ch],
                                 slot: 0,
+                                detector: layout_detect::LayoutDetector::new(
+                                    layout_detect::DetectorConfig::default(),
+                                    wrate as f32,
+                                ),
+                                last_active: layout_detect::ChannelSet::default(),
                                 primed: false,
                                 waited: 0,
                                 min_left: usize::MAX,
@@ -355,6 +377,11 @@ impl MultiController {
         let _ = self.direct.send(Command::Enabled(on));
     }
 
+    /// Silence an app until it plays a different channel layout.
+    pub fn stop_until_format_changes(&self, key: AppKey) {
+        let _ = self.direct.send(Command::StopUntilFormatChanges(key));
+    }
+
     pub fn shutdown(mut self) {
         self.stop();
     }
@@ -444,6 +471,10 @@ fn audio_thread(
                             app.slot = slot;
                             app_status.keys[slot].store(app.key, Ordering::Relaxed);
                             app_status.peak[slot].store(0, Ordering::Relaxed);
+                            app_status.layout[slot].store(NO_LAYOUT, Ordering::Relaxed);
+                            app_status.mono[slot].store(false, Ordering::Relaxed);
+                            app_status.nonstandard[slot].store(false, Ordering::Relaxed);
+                            app_status.stopped[slot].store(false, Ordering::Relaxed);
                             apps.push(app);
                         }
                         // Too many apps: this one isn't mixed.
@@ -484,6 +515,11 @@ fn audio_thread(
                 Command::Enabled(on) => {
                     enabled = on;
                     status.set_enabled(on);
+                }
+                Command::StopUntilFormatChanges(key) => {
+                    if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
+                        a.engine.stop_until_format_changes(a.last_active);
+                    }
                 }
             }
         }
@@ -577,20 +613,26 @@ fn audio_thread(
             a.block_in[n..].fill(0.0);
 
             let out = &mut a.block_out[..b * oc];
-            if !enabled || a.mix.passthrough {
+            let det = if !enabled || a.mix.passthrough || a.engine.output_channels() != oc {
+                // Pass-through (or an engine for another output mode, being
+                // replaced): still detect what the app plays.
                 pass_through(&a.block_in, out, &cfg.output_layout, cfg.output_mode);
-                app_status.layout[a.slot].store(NO_LAYOUT, Ordering::Relaxed);
-            } else if a.engine.output_channels() == oc {
-                let det = a.engine.process(&a.block_in, out);
-                let code = det.layout.map_or(NO_LAYOUT, |l| {
-                    Layout::ALL.iter().position(|x| *x == l).unwrap_or(0) as u8
-                });
-                app_status.layout[a.slot].store(code, Ordering::Relaxed);
-                app_status.mono[a.slot].store(det.mono, Ordering::Relaxed);
+                app_status.stopped[a.slot].store(false, Ordering::Relaxed);
+                a.detector.process_block(&a.block_in)
             } else {
-                // Engine for another output mode (being replaced): pass.
-                pass_through(&a.block_in, out, &cfg.output_layout, cfg.output_mode);
+                let det = a.engine.process(&a.block_in, out);
+                app_status.stopped[a.slot].store(a.engine.is_stopped(), Ordering::Relaxed);
+                det
+            };
+            if !det.active.is_empty() {
+                a.last_active = det.active;
             }
+            let code = det.layout.map_or(NO_LAYOUT, |l| {
+                Layout::ALL.iter().position(|x| *x == l).unwrap_or(0) as u8
+            });
+            app_status.layout[a.slot].store(code, Ordering::Relaxed);
+            app_status.mono[a.slot].store(det.mono, Ordering::Relaxed);
+            app_status.nonstandard[a.slot].store(det.nonstandard, Ordering::Relaxed);
 
             let target = a.mix.volume.clamp(0.0, 1.0);
             let mut peak = 0.0f32;

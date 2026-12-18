@@ -124,6 +124,7 @@ fn rich_app() -> App {
             layout: Some(Layout::Surround71),
             profile: "Game".into(),
             screen: Some("DP-2".into()),
+            ..MixerRow::default()
         },
         MixerRow {
             id: "spotify".into(),
@@ -133,6 +134,7 @@ fn rich_app() -> App {
             layout: None,
             profile: "Music".into(),
             screen: None,
+            ..MixerRow::default()
         },
     ];
     app.detected = vec![
@@ -526,4 +528,82 @@ fn hovering_a_slider_explains_it() {
             .matches_image(dir.join("slider-tooltip.png"))
             .expect("write png")
     );
+}
+
+/// Problems are shown for the app that has them; pass-through apps get no
+/// mono error, but a hint when they play stereo or more.
+#[test]
+fn per_app_notices() {
+    use open_surround::{AppIssue, app_issues};
+    let mut app = rich_app();
+    app.per_app = true;
+    let row = |id: &str, name: &str| MixerRow {
+        id: id.into(),
+        name: name.into(),
+        playing: true,
+        peak: 0.4,
+        layout: Some(Layout::Stereo),
+        profile: "Music".into(),
+        ..MixerRow::default()
+    };
+    app.mixer_rows = vec![
+        MixerRow {
+            mono: true,
+            ..row("podcast", "Podcasts")
+        },
+        MixerRow {
+            mono: true,
+            ..row("voip", "Voice chat")
+        },
+        row("spotify", "Spotify"),
+        MixerRow {
+            nonstandard: true,
+            layout: Some(Layout::Surround51),
+            ..row("game", "Racing game")
+        },
+        MixerRow {
+            error: Some("could not capture stream 42: parec not found".into()),
+            playing: false,
+            ..row("broken", "Broken app")
+        },
+    ];
+    // Spotify is on pass-through (set by rich_app); so is the voice chat.
+    let _ = app.update(Message::MixPassthrough("voip".into(), true));
+    // The whole-output mono flag must not show a generic banner.
+    app.status.mono = true;
+    let issues: Vec<(String, AppIssue)> = app_issues(&app)
+        .into_iter()
+        .map(|(r, i)| (r.id.clone(), i))
+        .collect();
+    assert_eq!(
+        issues,
+        vec![
+            ("podcast".into(), AppIssue::Mono),
+            ("spotify".into(), AppIssue::PassthroughImprovable),
+            ("game".into(), AppIssue::Nonstandard),
+            ("broken".into(), AppIssue::CaptureFailed),
+        ],
+        "voice chat: mono on pass-through, nothing to say"
+    );
+    app.screen = Screen::Mixer;
+    capture(&app, "per-app-notices");
+
+    let _ = app.update(Message::DismissAppIssue(
+        "game".into(),
+        AppIssue::Nonstandard,
+    ));
+    assert!(
+        app.dismissed_issues
+            .contains(&("game".to_owned(), AppIssue::Nonstandard))
+    );
+    let _ = app.update(Message::MixPassthrough("spotify".into(), false));
+    assert!(!app.settings.app_mix("spotify").passthrough);
+    assert!(
+        !app_issues(&app).iter().any(|(r, _)| r.id == "spotify"),
+        "processed stereo: no notice"
+    );
+
+    // Outside per-app mixing, the whole-output banner is used.
+    app.per_app = false;
+    assert!(app_issues(&app).is_empty());
 }

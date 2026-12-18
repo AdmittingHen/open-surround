@@ -53,7 +53,7 @@ pub trait WindowSource: Send + Sync {
 }
 
 /// One app in the mixer list (apps that played since launch).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct MixerRow {
     pub id: String,
     pub name: String,
@@ -66,6 +66,14 @@ pub struct MixerRow {
     pub profile: String,
     /// Monitor id it sounds from (`None` = full surround).
     pub screen: Option<String>,
+    /// Playing mono or dual-mono content.
+    pub mono: bool,
+    /// Playing a channel pattern that isn't a standard layout.
+    pub nonstandard: bool,
+    /// Stopped until its audio format changes.
+    pub stopped: bool,
+    /// Why its audio can't be captured, if it can't.
+    pub error: Option<String>,
 }
 
 struct Live {
@@ -85,6 +93,10 @@ struct Shared {
     live: BTreeMap<AppKey, Live>,
     /// App id → display name, in order first seen (this launch).
     seen: Vec<(String, String)>,
+    /// Streams that couldn't be captured: when it was last tried, and why
+    /// (per app id). Retried every few seconds, not on every pass.
+    failed: BTreeMap<AppKey, std::time::Instant>,
+    errors: BTreeMap<String, String>,
 }
 
 /// Per-app mixing for one audio session.
@@ -179,6 +191,8 @@ impl Mixer {
             windows: None,
             live: BTreeMap::new(),
             seen: Vec::new(),
+            failed: BTreeMap::new(),
+            errors: BTreeMap::new(),
         }));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (t_ctl, t_shared, t_stop, t_known) =
@@ -206,14 +220,42 @@ impl Mixer {
                         t_ctl.remove_app(k);
                         sh.live.remove(&k);
                     }
+                    // Errors only last while the failing stream does.
+                    sh.failed.retain(|k, _| streams.iter().any(|s| s.key == *k));
+                    let failing: Vec<String> = streams
+                        .iter()
+                        .filter(|s| sh.failed.contains_key(&s.key))
+                        .map(|s| s.app.id.clone())
+                        .collect();
+                    sh.errors.retain(|id, _| failing.contains(id));
                     // New streams.
                     for st in streams {
                         if let Some(l) = sh.live.get_mut(&st.key) {
                             l.app.active = st.app.active;
                             continue;
                         }
-                        let Ok((handle, ring)) = source.open(st.key, rate, block) else {
+                        if sh
+                            .failed
+                            .get(&st.key)
+                            .is_some_and(|t| t.elapsed() < Duration::from_secs(5))
+                        {
                             continue;
+                        }
+                        if !sh.seen.iter().any(|(id, _)| *id == st.app.id) {
+                            sh.seen
+                                .push((st.app.id.clone(), st.app.display_name.clone()));
+                        }
+                        let (handle, ring) = match source.open(st.key, rate, block) {
+                            Ok(x) => {
+                                sh.failed.remove(&st.key);
+                                sh.errors.remove(&st.app.id);
+                                x
+                            }
+                            Err(e) => {
+                                sh.failed.insert(st.key, std::time::Instant::now());
+                                sh.errors.insert(st.app.id.clone(), e);
+                                continue;
+                            }
                         };
                         let eff = effective(&sh.settings, &t_known, &st.app);
                         let screen = screen_for(&sh, st.pid, &st.app);
@@ -321,6 +363,16 @@ impl Mixer {
         }
     }
 
+    /// Silence an app until it plays a different channel layout.
+    pub fn stop_until_format_changes(&self, app_id: &str) {
+        let Ok(sh) = self.shared.lock() else { return };
+        for (k, l) in &sh.live {
+            if l.app.id == app_id {
+                self.ctl.stop_until_format_changes(*k);
+            }
+        }
+    }
+
     /// Apps playing now (for Auto mode and the Home screen).
     pub fn playing(&self) -> Vec<PlayingApp> {
         self.shared
@@ -346,10 +398,11 @@ impl Mixer {
                     .map(|m| m.peak)
                     .fold(0.0f32, f32::max);
                 let screen = streams.iter().find_map(|(_, l)| l.screen.clone());
-                let layout = streams
+                let mine: Vec<&runtime::AppMeter> = streams
                     .iter()
                     .filter_map(|(k, _)| meters.iter().find(|m| m.key == **k))
-                    .find_map(|m| m.layout);
+                    .collect();
+                let layout = mine.iter().find_map(|m| m.layout);
                 let app = streams.first().map_or_else(
                     || PlayingApp {
                         id: id.clone(),
@@ -367,6 +420,10 @@ impl Mixer {
                     layout,
                     profile: profile_name(&sh.settings, &self.known, &app),
                     screen,
+                    mono: mine.iter().any(|m| m.mono),
+                    nonstandard: mine.iter().any(|m| m.nonstandard),
+                    stopped: mine.iter().any(|m| m.stopped),
+                    error: sh.errors.get(id).cloned(),
                 }
             })
             .collect()

@@ -18,7 +18,7 @@ use renderers::{LatencyMode, LayoutParams, OutputMode};
 
 use crate::fields::{self, GlobalField, Spec};
 use crate::platform::{Os, SPEAKER_LAYOUTS};
-use crate::{APP_NAME, App, DynField, FilePurpose, Message, NoticeKind, Screen};
+use crate::{APP_NAME, App, AppIssue, DynField, FilePurpose, Message, NoticeKind, Screen};
 
 const SIDEBAR_WIDTH: f32 = 190.0;
 const LABEL_WIDTH: f32 = 190.0;
@@ -166,7 +166,16 @@ fn banners(app: &App) -> Vec<Element<'_, Message>> {
             .into(),
         ));
     }
-    if app.status.mono {
+    // Per-app mixing: problems are shown for the app that has them.
+    for (r, issue) in crate::app_issues(app) {
+        if app.dismissed_issues.contains(&(r.id.clone(), issue)) {
+            continue;
+        }
+        out.push(app_banner(app, r, issue));
+    }
+    if app.per_app {
+        // (The whole-output notices below are for one-stream modes.)
+    } else if app.status.mono {
         out.push(banner(
             Color::from_rgb8(0x8b, 0x1e, 0x1e),
             column![
@@ -224,7 +233,7 @@ fn banners(app: &App) -> Vec<Element<'_, Message>> {
             .into(),
         ));
     }
-    if app.status.stopped {
+    if app.status.stopped && !app.per_app {
         out.push(banner(
             Color::from_rgb8(0x45, 0x45, 0x50),
             text("Stopped until the audio format changes.")
@@ -250,6 +259,104 @@ fn banners(app: &App) -> Vec<Element<'_, Message>> {
         ));
     }
     out
+}
+
+const RED: Color = Color::from_rgb8(0x8b, 0x1e, 0x1e);
+const AMBER: Color = Color::from_rgb8(0x7a, 0x5a, 0x10);
+const GREY: Color = Color::from_rgb8(0x45, 0x45, 0x50);
+
+/// Headline and detail of an app's notice.
+pub fn issue_text(app: &App, r: &crate::mixer::MixerRow, issue: AppIssue) -> (String, String) {
+    let name = r.name.as_str();
+    let layout = match r.layout {
+        Some(Layout::Stereo) => "stereo",
+        Some(l) => l.name(),
+        None => "multichannel audio",
+    };
+    match issue {
+        AppIssue::CaptureFailed => (
+            format!("{name}: its sound can't be picked up"),
+            r.error.clone().unwrap_or_default(),
+        ),
+        AppIssue::Mono => (
+            format!("{name} is playing mono audio, which isn't supported"),
+            "Its sound passes through unprocessed. Turn on pass-through for it in the Mixer to hide this."
+                .into(),
+        ),
+        AppIssue::PassthroughImprovable => (
+            format!("{name} could sound better"),
+            format!(
+                "It's on pass-through but is playing {layout}. Turn pass-through off to give it surround{}.",
+                if app.settings.app_mix(&r.id).profile == presets::mix::ProfileChoice::Auto {
+                    ""
+                } else {
+                    " with its profile"
+                }
+            ),
+        ),
+        AppIssue::Nonstandard => (
+            format!("{name}: unsupported channel layout"),
+            format!("Playing as {layout}. Quality may be reduced."),
+        ),
+        AppIssue::Stopped => (
+            format!("{name} is stopped until its audio format changes"),
+            String::new(),
+        ),
+    }
+}
+
+fn issue_color(issue: AppIssue) -> Color {
+    match issue {
+        AppIssue::CaptureFailed | AppIssue::Mono => RED,
+        AppIssue::PassthroughImprovable | AppIssue::Nonstandard => AMBER,
+        AppIssue::Stopped => GREY,
+    }
+}
+
+fn app_banner<'a>(
+    app: &'a App,
+    r: &'a crate::mixer::MixerRow,
+    issue: AppIssue,
+) -> Element<'a, Message> {
+    let (head, detail) = issue_text(app, r, issue);
+    let mut words = column![text(head).size(16)].spacing(4).width(Length::Fill);
+    if !detail.is_empty() {
+        words = words.push(text(detail).size(13));
+    }
+    let id = r.id.clone();
+    let mut row = row![words].spacing(12).align_y(Alignment::Center);
+    match issue {
+        AppIssue::PassthroughImprovable => {
+            row = row.push(
+                button(text("Turn off pass-through"))
+                    .style(button::secondary)
+                    .on_press(Message::MixPassthrough(id.clone(), false)),
+            );
+        }
+        AppIssue::Nonstandard => {
+            row = row.push(
+                button(text("Stop this app until its format changes"))
+                    .style(button::secondary)
+                    .on_press(Message::StopAppUntilFormatChanges(id.clone())),
+            );
+        }
+        AppIssue::Mono => {
+            row = row.push(
+                button(text("Use pass-through"))
+                    .style(button::secondary)
+                    .on_press(Message::MixPassthrough(id.clone(), true)),
+            );
+        }
+        AppIssue::CaptureFailed | AppIssue::Stopped => {}
+    }
+    if issue != AppIssue::Stopped {
+        row = row.push(
+            button(text("Dismiss"))
+                .style(button::text)
+                .on_press(Message::DismissAppIssue(id, issue)),
+        );
+    }
+    banner(issue_color(issue), row.into())
 }
 
 fn banner<'a>(color: Color, content: Element<'a, Message>) -> Element<'a, Message> {
@@ -605,17 +712,37 @@ fn mixer(app: &App) -> Element<'_, Message> {
                     .map_or(id.as_str(), |m| m.name.as_str());
                 format!(" — from {name}")
             });
-            format!(
-                "Playing{}{screen}",
+            let what = if r.mono {
+                " — mono".to_owned()
+            } else {
                 r.layout
                     .map_or_else(String::new, |l| format!(" — {}", l.name()))
-            )
+            };
+            format!("Playing{what}{screen}")
         };
         let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id);
+        let issue = crate::app_issues(app)
+            .into_iter()
+            .find(|(x, _)| x.id == r.id)
+            .map(|(_, i)| i);
+        let mut info = column![text(r.name.as_str()).size(17), text(status).size(12)].spacing(2);
+        if let Some(i) = issue {
+            let short = match i {
+                AppIssue::CaptureFailed => "Can't pick up its sound",
+                AppIssue::Mono => "Mono audio isn't supported",
+                AppIssue::PassthroughImprovable => "Would sound better without pass-through",
+                AppIssue::Nonstandard => "Unsupported channel layout",
+                AppIssue::Stopped => "Stopped until its format changes",
+            };
+            let c = issue_color(i);
+            info = info.push(text(short).size(12).color(Color::from_rgb(
+                (c.r * 2.2).min(1.0),
+                (c.g * 2.2).min(1.0),
+                (c.b * 2.2).min(1.0),
+            )));
+        }
         let header = row![
-            column![text(r.name.as_str()).size(17), text(status).size(12)]
-                .spacing(2)
-                .width(LABEL_WIDTH),
+            info.width(LABEL_WIDTH),
             progress_bar(0.0..=1.0, meter(r.peak)).girth(8),
         ]
         .spacing(12)
