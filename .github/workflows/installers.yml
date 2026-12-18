@@ -289,7 +289,7 @@ jobs:
         run: |
           mkdir dist
           # Installers only (not the driver build), each named as a beta.
-          find artifacts -type f ! -path 'artifacts/windows-driver/*' | while read -r f; do
+          find artifacts -type f ! -path 'artifacts/windows-driver/*' ! -name '*.wixpdb' | while read -r f; do
             n=$(basename "$f")
             case "$n" in *-beta*) ;; *) n="${n/$VERSION/$VERSION-beta}" ;; esac
             cp "$f" "dist/$n"
