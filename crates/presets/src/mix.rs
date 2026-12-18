@@ -527,6 +527,10 @@ mod tests {
             profile: ProfileChoice::Named("Game".into()),
             passthrough: true,
             monitor: MonitorChoice::Monitor("DP-1".into()),
+            bypass: renderers::Bypass {
+                eq: true,
+                ..renderers::Bypass::default()
+            },
         };
         let json = serde_json::to_string(&m).expect("json");
         let back: AppMix = serde_json::from_str(&json).expect("parse");
