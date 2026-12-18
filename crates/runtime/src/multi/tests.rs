@@ -312,7 +312,7 @@ fn bursty_input_plays_without_gaps() {
 /// plays once nothing more arrives.
 #[test]
 fn a_very_short_sound_still_plays() {
-    let out = run(400, |c| {
+    let out = run(4000, |c| {
         c.add_app(
             1,
             app_input(100, 0.5),
