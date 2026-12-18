@@ -199,6 +199,9 @@ pub enum Message {
     /// Circle drag: a monitor's direction (degrees, + = left) and distance.
     MonitorAround(String, f32, f32),
     MonitorDiagonal(String, f32),
+    /// Farther screens quieter: on/off and how strongly (0–2, 1 = natural).
+    MonitorDistanceLossEnabled(bool),
+    MonitorDistanceLoss(f32),
     /// Back to the flat arrangement (one monitor, or all with `None`).
     MonitorAroundClear(Option<String>),
     // Per-app notices
@@ -974,6 +977,15 @@ impl App {
                     m.diagonal_in = inches.clamp(10.0, 120.0);
                     self.changed();
                 }
+            }
+            Message::MonitorDistanceLossEnabled(on) => {
+                self.settings.monitors.distance_loss_enabled = on;
+                self.changed();
+            }
+            Message::MonitorDistanceLoss(v) => {
+                self.settings.monitors.distance_loss = v;
+                self.settings.monitors = self.settings.monitors.clone().clamped();
+                self.changed();
             }
             Message::MonitorAroundClear(id) => {
                 for m in &mut self.settings.monitors.monitors {

@@ -659,6 +659,10 @@ pub fn directions(label: &str) -> Option<(&'static str, &'static str)> {
             "This app is quieter in the mix (0 % is silent).",
             "This app is louder in the mix (100 % is its full level).",
         ),
+        "Distance loss" => (
+            "Distance matters less: far screens stay nearly as loud as the front one (0 % = no change).",
+            "Distance matters more: far screens get much quieter and near ones louder (100 % = natural).",
+        ),
         "Farthest screen at" => (
             "Side screens sound closer to straight ahead: a subtle shift.",
             "Side screens sound further round to your sides: a stronger sense of where each app is.",

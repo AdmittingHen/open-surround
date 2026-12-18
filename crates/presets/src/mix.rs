@@ -206,6 +206,10 @@ pub struct MonitorLayout {
     pub spread_deg: f32,
     /// Placement on/off.
     pub enabled: bool,
+    /// Screens farther than the front one sound quieter (nearer, louder).
+    pub distance_loss_enabled: bool,
+    /// How strongly: 1 = natural (−6 dB per doubling of distance), 0 = none.
+    pub distance_loss: f32,
 }
 
 impl Default for MonitorLayout {
@@ -215,6 +219,8 @@ impl Default for MonitorLayout {
             front: None,
             spread_deg: 60.0,
             enabled: true,
+            distance_loss_enabled: true,
+            distance_loss: 1.0,
         }
     }
 }
@@ -225,6 +231,11 @@ impl MonitorLayout {
             self.spread_deg.clamp(10.0, 150.0)
         } else {
             60.0
+        };
+        self.distance_loss = if self.distance_loss.is_finite() {
+            self.distance_loss.clamp(0.0, 2.0)
+        } else {
+            1.0
         };
         for m in &mut self.monitors {
             let fix = |v: f32, d: f32| if v.is_finite() { v } else { d };
@@ -277,7 +288,7 @@ impl MonitorLayout {
         }
         let m = self.monitors.iter().find(|m| m.id == id)?;
         Some(match m.around {
-            Some(a) => Self::physical_placement(m, front, a),
+            Some(a) => self.physical_placement(m, front, a),
             None => self.flat_placement(m, front),
         })
     }
@@ -285,7 +296,7 @@ impl MonitorLayout {
     /// A monitor placed around you: its real direction, how wide it looks
     /// from that distance, its height above or below the front screen, and
     /// a level for being nearer or farther than the front screen.
-    fn physical_placement(m: &MonitorPos, front: &MonitorPos, a: Around) -> Placement {
+    fn physical_placement(&self, m: &MonitorPos, front: &MonitorPos, a: Around) -> Placement {
         let a = a.clamped();
         let d = a.distance_m;
         let (w_m, h_m) = m.size_m();
@@ -300,9 +311,19 @@ impl MonitorLayout {
             azimuth_deg: a.azimuth_deg,
             elevation_deg: up_m.atan2(d).to_degrees(),
             width_deg: (2.0 * (w_m / 2.0).atan2(d).to_degrees()).clamp(4.0, 90.0),
-            level: (front.distance_m() / d).clamp(0.5, 1.5),
+            level: self.distance_level(front.distance_m(), d),
         }
         .clamped()
+    }
+
+    /// Level for a screen `d` metres away when the front one is at
+    /// `front_d`: inverse distance, scaled by the loss setting.
+    pub fn distance_level(&self, front_d: f32, d: f32) -> f32 {
+        if !self.distance_loss_enabled {
+            return 1.0;
+        }
+        let k = self.distance_loss.clamp(0.0, 2.0);
+        (front_d.max(0.01) / d.max(0.01)).powf(k).clamp(0.25, 2.0)
     }
 
     /// A monitor from the flat arrangement: offsets from the front screen
@@ -447,6 +468,7 @@ mod tests {
             front: Some("center".into()),
             spread_deg: 60.0,
             enabled: true,
+            ..MonitorLayout::default()
         };
         assert_eq!(layout.placement_for("center"), None, "front keeps surround");
         let l = layout.placement_for("left").expect("left placed");
@@ -553,6 +575,15 @@ mod tests {
             "same distance as the front"
         );
         assert!(back.elevation_deg.abs() < 1e-3, "same height as the front");
+        // Twice as far: -6 dB at the natural setting, adjustable, or off.
+        let db = |l: &MonitorLayout| 20.0 * l.placement_for("back").expect("back").level.log10();
+        assert!((db(&l) + 6.02).abs() < 0.1, "{}", db(&l));
+        let mut half = l.clone();
+        half.distance_loss = 0.5;
+        assert!((db(&half) + 3.01).abs() < 0.1, "{}", db(&half));
+        let mut off = l.clone();
+        off.distance_loss_enabled = false;
+        assert!(db(&off).abs() < 1e-4);
     }
 
     #[test]

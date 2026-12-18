@@ -1441,6 +1441,33 @@ fn screens(app: &App) -> Element<'_, Message> {
                 l.spread_deg,
                 Message::MonitorSpread
             ),
+            toggler(l.distance_loss_enabled)
+                .label("Farther screens sound quieter")
+                .on_toggle(Message::MonitorDistanceLossEnabled),
+            {
+                let row = slider_row(
+                    fields::Spec {
+                        label: "Distance loss",
+                        min: 0.0,
+                        max: 2.0,
+                        step: 0.05,
+                        unit: "%",
+                        scale: 100.0,
+                        help: "How much quieter a screen farther than the straight-ahead one sounds (and louder if nearer). 100 % is natural: 6 dB per doubling of distance. Applies to screens placed around you.",
+                    },
+                    l.distance_loss,
+                    Message::MonitorDistanceLoss,
+                );
+                if l.distance_loss_enabled {
+                    row
+                } else {
+                    container(row).style(|_t: &Theme| container::Style {
+                        text_color: Some(Color::from_rgb8(0x80, 0x80, 0x88)),
+                        ..container::Style::default()
+                    })
+                    .into()
+                }
+            },
             row![
                 button(text("Add a screen")).on_press(Message::MonitorAdd),
                 button(text("Reset to the desktop's arrangement"))

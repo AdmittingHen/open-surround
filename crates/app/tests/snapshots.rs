@@ -628,6 +628,20 @@ fn screens_around_you() {
     let behind = l.placement_for("DP-2").expect("placed");
     assert!((behind.azimuth_deg + 135.0).abs() < 1e-3);
     assert!(behind.level < 1.0, "farther than the front screen");
+    let lvl = |app: &App| {
+        app.settings
+            .monitors
+            .placement_for("DP-2")
+            .expect("placed")
+            .level
+    };
+    let natural = lvl(&app);
+    let _ = app.update(Message::MonitorDistanceLoss(0.5));
+    assert!(lvl(&app) > natural && lvl(&app) < 1.0, "half the loss");
+    let _ = app.update(Message::MonitorDistanceLossEnabled(false));
+    assert_eq!(lvl(&app), 1.0, "loss off");
+    let _ = app.update(Message::MonitorDistanceLossEnabled(true));
+    let _ = app.update(Message::MonitorDistanceLoss(1.0));
     app.monitor_selected = Some("DP-2".into());
     capture(&app, "screen-screens-around");
     // The whole page, to see the circle.
