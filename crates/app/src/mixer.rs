@@ -36,6 +36,11 @@ pub trait StreamSource: Send {
         rate: u32,
         block: usize,
     ) -> Result<(Handle, rtrb::Consumer<f32>), String>;
+    /// Wait until streams may have changed, or `timeout`. Sources that
+    /// get change events return early; others just wait.
+    fn wait(&mut self, timeout: Duration) {
+        std::thread::sleep(timeout);
+    }
 }
 
 /// Keeps a capture running; dropping it stops the capture.
@@ -262,7 +267,9 @@ impl Mixer {
                         }
                     }
                     drop(sh);
-                    std::thread::sleep(Duration::from_millis(300));
+                    // New streams are picked up as soon as the source says
+                    // so; the timeout keeps windows followed.
+                    source.wait(Duration::from_millis(300));
                 }
             })
             .ok();

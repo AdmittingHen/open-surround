@@ -365,12 +365,20 @@ impl crate::mixer::StreamSource for WinStreams {
 #[cfg(pulse_backend)]
 struct PulseStreams {
     sink_index: u32,
+    events: platform_linux::events::StreamEvents,
+    /// Last listing, reused until something changes (or every 2 s).
+    cache: Vec<crate::mixer::SourceStream>,
+    fresh: bool,
+    listed_at: std::time::Instant,
 }
 
 #[cfg(pulse_backend)]
 impl crate::mixer::StreamSource for PulseStreams {
     fn streams(&mut self) -> Vec<crate::mixer::SourceStream> {
-        platform_linux::app_streams(self.sink_index)
+        if self.fresh && self.listed_at.elapsed() < std::time::Duration::from_secs(2) {
+            return self.cache.clone();
+        }
+        self.cache = platform_linux::app_streams(self.sink_index)
             .unwrap_or_default()
             .into_iter()
             .map(|s| crate::mixer::SourceStream {
@@ -378,7 +386,16 @@ impl crate::mixer::StreamSource for PulseStreams {
                 app: s.app,
                 pid: s.pid,
             })
-            .collect()
+            .collect();
+        self.fresh = true;
+        self.listed_at = std::time::Instant::now();
+        self.cache.clone()
+    }
+
+    fn wait(&mut self, timeout: std::time::Duration) {
+        if self.events.wait(timeout) {
+            self.fresh = false;
+        }
     }
 
     fn open(
@@ -825,6 +842,10 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
         );
         let source = Box::new(PulseStreams {
             sink_index: sink.index,
+            events: platform_linux::events::StreamEvents::start(),
+            cache: Vec::new(),
+            fresh: false,
+            listed_at: std::time::Instant::now(),
         });
         let mixer = crate::mixer::Mixer::start(ctl, source, settings, rate, block);
         Ok(Running {

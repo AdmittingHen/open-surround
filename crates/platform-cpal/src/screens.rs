@@ -55,6 +55,9 @@ fn platform_windows() -> Vec<RawWindow> {
 pub struct Tracker {
     cache: Mutex<Option<(Instant, Vec<TrackedWindow>)>>,
     sys: Mutex<Option<System>>,
+    /// When the full process list was last read (it is only needed for
+    /// parent lookups, which rarely change; reading it is costly).
+    procs_at: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for Tracker {
@@ -122,12 +125,25 @@ impl Tracker {
     /// services, game helper processes).
     fn same_app_pids(&self, pid: u32) -> Vec<u32> {
         let mut out = vec![pid];
+        let stale = self
+            .procs_at
+            .lock()
+            .map(|mut t| {
+                let stale = t.is_none_or(|t| t.elapsed() > Duration::from_secs(5));
+                if stale {
+                    *t = Some(Instant::now());
+                }
+                stale
+            })
+            .unwrap_or(true);
         let _ = self.with_sys(|sys| {
-            sys.refresh_processes_specifics(
-                ProcessesToUpdate::All,
-                true,
-                ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
-            );
+            if stale || sys.process(Pid::from_u32(pid)).is_none() {
+                sys.refresh_processes_specifics(
+                    ProcessesToUpdate::All,
+                    true,
+                    ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+                );
+            }
             let Some(me) = sys.process(Pid::from_u32(pid)) else {
                 return;
             };

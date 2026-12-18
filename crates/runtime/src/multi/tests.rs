@@ -325,3 +325,56 @@ fn a_very_short_sound_still_plays() {
     });
     assert!(energy(&out) > 0.5, "short sound played: {}", energy(&out));
 }
+
+/// An app with nothing to play stops being processed, and comes back when
+/// it plays again.
+#[test]
+fn idle_apps_are_skipped_and_resume() {
+    let (mut p, c) = rtrb::RingBuffer::<f32>::new(48_000 * DEVICE_CHANNELS);
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let go = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ctl = MultiHost::spawn(
+        Box::new(Bursty {
+            out: out.clone(),
+            left: 2500,
+            feed: rtrb::RingBuffer::new(1).0,
+            n: 0,
+            go: go.clone(),
+        }),
+        cfg(),
+    );
+    ctl.add_app(
+        1,
+        c,
+        builder(),
+        Mix {
+            volume: 1.0,
+            passthrough: true,
+        },
+    );
+    // Silent for well over 3 s of blocks, then a sound.
+    let block = cfg().block;
+    let idle_blocks = 3 * 48_000 / block;
+    for _ in 0..20_000 {
+        if out.lock().expect("out").len() / 2 / block > idle_blocks + 200 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    for _ in 0..8 * block {
+        for ch in 0..DEVICE_CHANNELS {
+            let _ = p.push(if ch < 2 { 0.5 } else { 0.0 });
+        }
+    }
+    for _ in 0..4000 {
+        if !ctl.status().snapshot().running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = out.lock().expect("out").clone();
+    assert!(
+        out.iter().any(|v| *v > 0.3),
+        "the app played again after being idle"
+    );
+}

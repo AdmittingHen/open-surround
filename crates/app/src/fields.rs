@@ -495,3 +495,202 @@ mod tests {
         }
     }
 }
+
+/// What moving a slider each way does to the sound: (left/lower,
+/// right/higher). Keyed by the slider's label; every slider has one.
+pub fn directions(label: &str) -> Option<(&'static str, &'static str)> {
+    Some(match label {
+        // Global
+        "Surround intensity" => (
+            "Closer to plain stereo: sound stays between your ears, less sense of space around you.",
+            "Full virtual surround: sound wraps around and behind you; effects and ambience come from all directions.",
+        ),
+        "Room size" => (
+            "A small, tight room: short, dry reflections; close and intimate.",
+            "A large hall: longer, more spacious reverb that lingers after each sound.",
+        ),
+        "Room mix" => (
+            "Drier and more direct: clearer detail, but more \"inside your head\".",
+            "More room sound: speakers feel further out in a real space, with a softer, more distant edge.",
+        ),
+        "Virtual distance" => (
+            "Speakers feel close: direct, punchy and loud.",
+            "Speakers feel further away: quieter direct sound with more room around it.",
+        ),
+        "Height strength" => (
+            "Less sound from above: a flatter sound field at ear level.",
+            "More sound from above: rain, aircraft and overhead effects stand out more.",
+        ),
+        "Crossfeed" => (
+            "Each ear hears only its own side: widest, but hard-panned sounds can feel unnatural on headphones.",
+            "Each ear hears a little of the other side, like speakers do: more relaxed and natural, slightly narrower.",
+        ),
+        "Speaker angle" => (
+            "For speakers close together (e.g. a laptop or monitor speakers): the effect is tuned for a narrow setup.",
+            "For speakers set wide apart: matches a wider desk or room setup.",
+        ),
+        "Crosstalk cancellation" => (
+            "Gentler: natural speaker sound, a smaller 3D effect, works anywhere in the room.",
+            "Stronger 3D effect from two speakers (sounds can appear beside you), but you need to sit in the sweet spot.",
+        ),
+        "Bass crossover" => (
+            "Your main speakers play more of the bass; the subwoofer only gets the deepest notes.",
+            "The subwoofer takes over more of the bass, easing the load on small main speakers.",
+        ),
+        "Output gain" => (
+            "Quieter overall.",
+            "Louder overall; the limiter catches peaks so it won't clip, but very high settings squash loud moments.",
+        ),
+        // Per layout
+        "Center extraction" => (
+            "Voices and centred sounds stay spread across left and right, as in the original stereo.",
+            "Voices and centred sounds move into a virtual centre speaker: clearer, more focused dialogue.",
+        ),
+        "Ambience to rear" => (
+            "Everything stays in front of you.",
+            "Echoes, crowd and room sound move to the virtual surrounds behind you: more immersive.",
+        ),
+        "Stereo width" => (
+            "Narrower front image, toward mono.",
+            "Wider front image; very high settings can sound hollow.",
+        ),
+        "Rear delay" => (
+            "Rear sound arrives right away: tighter, but it can pull sound toward the back.",
+            "Rear sound arrives a little later: keeps the main sound anchored in front and makes the space feel bigger.",
+        ),
+        "Height synthesis" => (
+            "No made-up height: only real height channels play from above.",
+            "Ambience is lifted above you: the \"Atmos-like\" overhead layer gets stronger.",
+        ),
+        "Front angle" => (
+            "Front speakers closer together: a narrower, more focused front.",
+            "Front speakers further apart: a wider front stage.",
+        ),
+        "Dialog (center) level" => (
+            "Quieter dialogue and centre sounds.",
+            "Louder dialogue: easier to follow speech over music and effects.",
+        ),
+        "LFE gain" => (
+            "Less low-frequency rumble from the effects channel (explosions, engines).",
+            "More rumble and impact from the effects channel.",
+        ),
+        "LFE crossover" => (
+            "Only the deepest rumble comes through the effects channel: tighter bass.",
+            "More of the upper bass comes through the effects channel: fuller, boomier.",
+        ),
+        "Surround angle" => (
+            "Surrounds sit more to your sides.",
+            "Surrounds sit further behind you.",
+        ),
+        "Side ↔ rear placement" => (
+            "Surround channels come from your sides.",
+            "Surround channels come from behind you.",
+        ),
+        "Side angle" => (
+            "Side speakers move slightly forward.",
+            "Side speakers move slightly back.",
+        ),
+        "Rear angle" => (
+            "Rear speakers sit more to the back-sides.",
+            "Rear speakers sit more directly behind you.",
+        ),
+        "Rear spread" => (
+            "Rear speakers close together behind you: a focused rear.",
+            "Rear speakers spread apart: a wider sound behind you.",
+        ),
+        "Back-center width" => (
+            "The back-centre channel is a tight point directly behind you.",
+            "The back-centre channel is spread wider across the back.",
+        ),
+        "Height elevation" => (
+            "Height speakers sit lower: overhead sound is closer to ear level.",
+            "Height speakers sit higher: sound from directly overhead.",
+        ),
+        "Height level" => (
+            "Quieter height channels.",
+            "Louder height channels: more sound from above.",
+        ),
+        "Height spread" => (
+            "Height speakers sit further to the front and back: overhead sound moves over you front to back.",
+            "Height speakers sit closer to overhead at your sides.",
+        ),
+        // EQ, dynamic EQ, mixer, screens
+        "Preamp" => (
+            "Lowers the level before the EQ: leaves room for boosts so they don't clip.",
+            "Raises the level before the EQ: louder, but big boosts may hit the limiter.",
+        ),
+        "Frequency" | "Freq" => (
+            "Moves this band toward the bass (low notes, rumble, warmth).",
+            "Moves this band toward the treble (clarity, sibilance, air).",
+        ),
+        "Gain" => (
+            "Cuts this band: less of these frequencies.",
+            "Boosts this band: more of these frequencies.",
+        ),
+        "Q" => (
+            "A broad, gentle change across many frequencies.",
+            "A narrow, precise change to just a few frequencies.",
+        ),
+        "Threshold" => (
+            "The band reacts to quieter sounds: works more of the time.",
+            "The band only reacts to loud sounds: works less often.",
+        ),
+        "Ratio" => (
+            "A light, subtle reaction.",
+            "A strong reaction: the band changes a lot once over the threshold.",
+        ),
+        "Attack" => (
+            "Reacts instantly: catches sudden sounds, can sound abrupt.",
+            "Reacts slowly: smoother, lets short peaks through.",
+        ),
+        "Release" => (
+            "Lets go quickly: lively, can \"pump\".",
+            "Lets go slowly: smoother and steadier.",
+        ),
+        "Max" => (
+            "Limits how far the band can change: subtle.",
+            "Lets the band change a lot: a stronger effect.",
+        ),
+        "Intensity" => (
+            "Weaker dynamic EQ: closer to the untouched sound.",
+            "Stronger dynamic EQ: the preset's character is more pronounced.",
+        ),
+        "Volume" => (
+            "This app is quieter in the mix (0 % is silent).",
+            "This app is louder in the mix (100 % is its full level).",
+        ),
+        "Farthest screen at" => (
+            "Side screens sound closer to straight ahead: a subtle shift.",
+            "Side screens sound further round to your sides: a stronger sense of where each app is.",
+        ),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod direction_tests {
+    use super::*;
+
+    #[test]
+    fn every_global_and_layout_slider_explains_both_directions() {
+        use renderers::OutputMode;
+        for mode in [
+            OutputMode::Headphones,
+            OutputMode::StereoSpeakers,
+            OutputMode::SurroundSpeakers,
+        ] {
+            for f in GlobalField::for_mode(mode) {
+                assert!(directions(f.spec().label).is_some(), "{}", f.spec().label);
+            }
+        }
+        for l in layout_detect::Layout::ALL {
+            for f in LayoutParams::fields_for(l) {
+                assert!(
+                    directions(layout_spec(*f).label).is_some(),
+                    "{}",
+                    layout_spec(*f).label
+                );
+            }
+        }
+    }
+}

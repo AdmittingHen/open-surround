@@ -18,6 +18,8 @@ pub mod upmix;
 #[cfg(target_os = "linux")]
 pub mod appcapture;
 #[cfg(target_os = "linux")]
+pub mod events;
+#[cfg(target_os = "linux")]
 pub mod windows;
 
 /// Application name on our own audio streams.

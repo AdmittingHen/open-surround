@@ -481,7 +481,14 @@ impl App {
 
     pub fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
-            iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
+            // Meters need 10 updates a second while a window shows them;
+            // in the tray, a slow tick is plenty (saves CPU and wake-ups).
+            iced::time::every(Duration::from_millis(if self.window.is_some() {
+                100
+            } else {
+                500
+            }))
+            .map(|_| Message::Tick),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
         ])
@@ -1355,11 +1362,14 @@ impl App {
             }
         }
         if let Some(m) = self.running.as_ref().and_then(Running::mixer)
+            && self.window.is_some()
             && self.ticks.is_multiple_of(3)
         {
             self.mixer_rows = m.rows();
         }
-        if self.ticks.is_multiple_of(10) {
+        // About once a second either way (the tick is slower in the tray).
+        let second = if self.window.is_some() { 10 } else { 2 };
+        if self.ticks.is_multiple_of(second) {
             self.refresh_screens();
         }
         if let Some(r) = &self.running {
@@ -1382,7 +1392,7 @@ impl App {
                 TrayEvent::Quit => return self.quit(),
             }
         }
-        if self.ticks.is_multiple_of(10)
+        if self.ticks.is_multiple_of(second)
             && !self.polling_apps
             && let Some(poll) = self.running.as_ref().map(platform::app_poller)
         {

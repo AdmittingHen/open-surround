@@ -6,7 +6,7 @@ use eq::{BandType, DynamicDirection, PresetKind};
 use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::widget::{
     Column, button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable,
-    slider, space, text, text_input, toggler,
+    slider, space, text, text_input, toggler, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse,
@@ -296,12 +296,38 @@ fn card<'a>(heading: &'a str, value: String, detail: String) -> Element<'a, Mess
     .into()
 }
 
+/// Hovering a slider shows what it does and how each direction changes
+/// the sound.
+fn explained<'a>(
+    el: impl Into<Element<'a, Message>>,
+    label: &str,
+    help: &str,
+) -> Element<'a, Message> {
+    let Some((lower, higher)) = fields::directions(label) else {
+        return el.into();
+    };
+    let mut tip = column![].spacing(6).max_width(380);
+    if !help.is_empty() {
+        tip = tip.push(text(help.to_owned()).size(13));
+    }
+    tip = tip
+        .push(text(format!("◀  Left / lower: {lower}")).size(13))
+        .push(text(format!("▶  Right / higher: {higher}")).size(13));
+    tooltip(
+        el,
+        container(tip).padding(10).style(container::rounded_box),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .into()
+}
+
 fn slider_row<'a>(
     spec: Spec,
     value: f32,
     on_change: impl Fn(f32) -> Message + 'a,
 ) -> Element<'a, Message> {
-    row![
+    let row = row![
         text(spec.label).width(LABEL_WIDTH),
         slider(
             spec.min..=spec.max,
@@ -313,8 +339,8 @@ fn slider_row<'a>(
         text(spec.format(value)).width(VALUE_WIDTH),
     ]
     .spacing(12)
-    .align_y(Alignment::Center)
-    .into()
+    .align_y(Alignment::Center);
+    explained(row, spec.label, spec.help)
 }
 
 fn db(level: f32) -> f32 {
@@ -605,6 +631,11 @@ fn mixer(app: &App) -> Element<'_, Message> {
         ]
         .spacing(12)
         .align_y(Alignment::Center);
+        let volume = explained(
+            volume,
+            "Volume",
+            "This app's level in the mix (remembered for next time).",
+        );
         let options = row![
             text("Profile"),
             pick_list(picks, current_profile, move |p| Message::MixProfile(
@@ -1233,7 +1264,7 @@ fn eq_screen(app: &App) -> Element<'_, Message> {
                 step: 0.1,
                 unit: "dB",
                 scale: 1.0,
-                help: "",
+                help: "Level before the equalizer.",
             };
             let graph = canvas::Canvas::new(EqGraph { eq: &slot.eq })
                 .width(Length::Fill)
@@ -1251,10 +1282,16 @@ fn eq_screen(app: &App) -> Element<'_, Message> {
                                     Message::BandType(i, t.0)
                                 }),
                                 text(format!("{:.0} Hz", b.freq_hz)).width(90),
-                                slider(0.0..=1000.0, fields::freq_to_pos(b.freq_hz), move |p| {
-                                    Message::BandFreqPos(i, p)
-                                })
-                                .width(Length::Fill),
+                                explained(
+                                    slider(
+                                        0.0..=1000.0,
+                                        fields::freq_to_pos(b.freq_hz),
+                                        move |p| { Message::BandFreqPos(i, p) }
+                                    )
+                                    .width(Length::Fill),
+                                    "Frequency",
+                                    "Where this band works, from deep bass to high treble."
+                                ),
                                 button(text("Remove"))
                                     .style(button::text)
                                     .on_press(Message::BandRemove(i)),
@@ -1263,14 +1300,24 @@ fn eq_screen(app: &App) -> Element<'_, Message> {
                             .align_y(Alignment::Center),
                             row![
                                 text("Gain").width(40),
-                                slider(-24.0..=24.0, b.gain_db, move |g| Message::BandGain(i, g))
+                                explained(
+                                    slider(-24.0..=24.0, b.gain_db, move |g| Message::BandGain(
+                                        i, g
+                                    ))
                                     .step(0.1_f32),
+                                    "Gain",
+                                    "How much this band boosts or cuts."
+                                ),
                                 text(format!("{:+.1} dB", b.gain_db)).width(70),
                                 text("Q").width(20),
-                                slider(0.1..=10.0, b.q.clamp(0.1, 10.0), move |q| Message::BandQ(
-                                    i, q
-                                ))
-                                .step(0.01_f32),
+                                explained(
+                                    slider(0.1..=10.0, b.q.clamp(0.1, 10.0), move |q| {
+                                        Message::BandQ(i, q)
+                                    })
+                                    .step(0.01_f32),
+                                    "Q",
+                                    "How wide a range of frequencies this band affects."
+                                ),
                                 text(format!("{:.2}", b.q)).width(50),
                             ]
                             .spacing(10)
@@ -1386,7 +1433,7 @@ fn dynamic(app: &App) -> Element<'_, Message> {
         step: 0.01,
         unit: "%",
         scale: 100.0,
-        help: "",
+        help: "How strongly the dynamic EQ preset acts.",
     };
     let mut bands = column![].spacing(8);
     for (i, b) in preset.bands.iter().enumerate() {
@@ -1408,18 +1455,22 @@ fn dynamic(app: &App) -> Element<'_, Message> {
                      step: f32,
                      f: DynField,
                      fmt: String| {
-            row![
-                text(label).width(70).size(13),
-                slider(
-                    range.clone(),
-                    v.clamp(*range.start(), *range.end()),
-                    move |x| Message::DynValue(i, f, x)
-                )
-                .step(step),
-                text(fmt).width(70).size(13),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
+            explained(
+                row![
+                    text(label).width(70).size(13),
+                    slider(
+                        range.clone(),
+                        v.clamp(*range.start(), *range.end()),
+                        move |x| Message::DynValue(i, f, x)
+                    )
+                    .step(step),
+                    text(fmt).width(70).size(13),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+                label,
+                "",
+            )
         };
         bands = bands.push(
             container(

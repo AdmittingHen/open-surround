@@ -138,10 +138,21 @@ struct AppChannel {
     /// Blocks spent waiting with some audio queued (a short sound or the
     /// end of a stream is played once it has waited long enough).
     waited: usize,
+    /// Smallest backlog (samples) seen in the current window, and blocks
+    /// counted in it: audio that has stayed queued for a whole window is
+    /// only delay, so it is dropped.
+    min_left: usize,
+    window: usize,
+    /// Blocks in a row with no audio at all; a paused app stops costing
+    /// processing once its sound has died away.
+    idle: usize,
 }
 
+/// Blocks per backlog check (~0.5 s at 128-frame blocks, 48 kHz).
+const TRIM_WINDOW: usize = 192;
+
 /// Blocks queued before an app starts (or restarts after running dry).
-const PRIME_BLOCKS: usize = 3;
+const PRIME_BLOCKS: usize = 2;
 
 enum Job {
     Add {
@@ -247,6 +258,9 @@ impl MultiHost {
                                 slot: 0,
                                 primed: false,
                                 waited: 0,
+                                min_left: usize::MAX,
+                                window: 0,
+                                idle: 0,
                             });
                             send(Command::Add(app), &mut cmd_tx);
                         }
@@ -476,6 +490,7 @@ fn audio_thread(
 
         mix.fill(0.0);
         let mut loudest = (0.0f32, None);
+        let idle_blocks = 3 * cfg.sample_rate as usize / b.max(1);
         for a in &mut apps {
             // Take one block of this app's audio (silence if it's behind).
             let need = b * DEVICE_CHANNELS;
@@ -518,6 +533,46 @@ fn audio_thread(
                 a.block_in[..x.len()].copy_from_slice(x);
                 a.block_in[x.len()..x.len() + y.len()].copy_from_slice(y);
                 chunk.commit_all();
+            }
+            // Standing backlog: if more than a block stayed queued for the
+            // whole window (e.g. what piled up while the app's engine was
+            // built), it only adds delay; drop it.
+            if a.primed {
+                a.min_left = a.min_left.min(a.input.slots());
+                a.window += 1;
+                if a.window >= TRIM_WINDOW {
+                    // Only a real pile-up (over 3 blocks at the lowest
+                    // point), cut to 2: small jitter is left alone, as
+                    // every trim skips a little audio.
+                    let extra = if a.min_left > 3 * need {
+                        (a.min_left - 2 * need) / DEVICE_CHANNELS * DEVICE_CHANNELS
+                    } else {
+                        0
+                    };
+                    if extra > 0
+                        && let Ok(chunk) = a.input.read_chunk(extra)
+                    {
+                        chunk.commit_all();
+                        status.add_adjustment();
+                    }
+                    a.min_left = usize::MAX;
+                    a.window = 0;
+                }
+            } else {
+                a.min_left = usize::MAX;
+                a.window = 0;
+            }
+            if n == 0 && avail == 0 {
+                a.idle = a.idle.saturating_add(1);
+            } else {
+                a.idle = 0;
+            }
+            // Nothing for ~3 s: its reverb and EQ tails have died away, so
+            // skip it until audio comes back.
+            if a.idle > idle_blocks {
+                let old = f32::from_bits(app_status.peak[a.slot].load(Ordering::Relaxed));
+                app_status.peak[a.slot].store((old * 0.85).to_bits(), Ordering::Relaxed);
+                continue;
             }
             a.block_in[n..].fill(0.0);
 

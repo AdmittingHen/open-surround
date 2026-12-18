@@ -505,3 +505,25 @@ fn device_screen_per_os() {
     };
     capture(&app, "device-macos");
 }
+
+/// Hovering a slider shows what each direction does to the sound.
+#[test]
+fn hovering_a_slider_explains_it() {
+    let mut app = rich_app();
+    app.screen = Screen::Surround;
+    let dir = out_dir();
+    let mut ui = Simulator::with_size(IcedSettings::default(), SIZE, app.view());
+    let label = ui.find("Room size").expect("Room size slider").bounds();
+    // Over the slider, to the right of its label.
+    let p = iced::Point::new(label.x + label.width + 200.0, label.center_y());
+    ui.point_at(p);
+    let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+        position: p,
+    })]);
+    let snapshot = ui.snapshot(&Theme::Dark).expect("render snapshot");
+    assert!(
+        snapshot
+            .matches_image(dir.join("slider-tooltip.png"))
+            .expect("write png")
+    );
+}

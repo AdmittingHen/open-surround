@@ -115,6 +115,10 @@ jobs:
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p platform-linux --test live_capture_end -- --nocapture
+      - name: App-to-output delay through the mixer
+        env:
+          OPENSURROUND_LIVE_PULSE: "1"
+        run: cargo test -p open-surround --test live_latency -- --nocapture
       - name: Round trip through the cpal stream pair (Windows/macOS code path, via ALSA)
         env:
           OPENSURROUND_LIVE_CPAL: "1"
