@@ -250,6 +250,8 @@ pub fn merge_screens(
                     y,
                     width: d.width,
                     height: d.height,
+                    around: None,
+                    diagonal_in: presets::mix::DEFAULT_DIAGONAL_IN,
                 });
             }
         }

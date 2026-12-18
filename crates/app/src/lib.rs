@@ -196,6 +196,11 @@ pub enum Message {
     MonitorRemove(String),
     MonitorSize(String, f32, f32),
     MonitorsReset,
+    /// Circle drag: a monitor's direction (degrees, + = left) and distance.
+    MonitorAround(String, f32, f32),
+    MonitorDiagonal(String, f32),
+    /// Back to the flat arrangement (one monitor, or all with `None`).
+    MonitorAroundClear(Option<String>),
     // Per-app notices
     DismissAppIssue(String, AppIssue),
     StopAppUntilFormatChanges(String),
@@ -895,6 +900,8 @@ impl App {
                         y: 0.0,
                         width: 1920.0,
                         height: 1080.0,
+                        around: None,
+                        diagonal_in: presets::mix::DEFAULT_DIAGONAL_IN,
                     });
                 if self.settings.monitors.front.is_none() {
                     self.settings.monitors.front = Some(id.clone());
@@ -928,6 +935,53 @@ impl App {
                     m.height = h;
                     self.changed();
                 }
+            }
+            Message::MonitorAround(id, az, d) => {
+                let front = self.settings.monitors.front_monitor().map(|f| f.id.clone());
+                if let Some(m) = self
+                    .settings
+                    .monitors
+                    .monitors
+                    .iter_mut()
+                    .find(|m| m.id == id)
+                {
+                    // The front screen is straight ahead by definition; only
+                    // its distance moves.
+                    let az = if front.as_deref() == Some(id.as_str()) {
+                        0.0
+                    } else {
+                        az.round()
+                    };
+                    m.around = Some(
+                        presets::mix::Around {
+                            azimuth_deg: az,
+                            distance_m: (d * 20.0).round() / 20.0,
+                        }
+                        .clamped(),
+                    );
+                    self.monitor_selected = Some(id);
+                    self.changed();
+                }
+            }
+            Message::MonitorDiagonal(id, inches) => {
+                if let Some(m) = self
+                    .settings
+                    .monitors
+                    .monitors
+                    .iter_mut()
+                    .find(|m| m.id == id)
+                {
+                    m.diagonal_in = inches.clamp(10.0, 120.0);
+                    self.changed();
+                }
+            }
+            Message::MonitorAroundClear(id) => {
+                for m in &mut self.settings.monitors.monitors {
+                    if id.as_ref().is_none_or(|i| *i == m.id) {
+                        m.around = None;
+                    }
+                }
+                self.changed();
             }
             Message::MonitorsReset => {
                 let l = &mut self.settings.monitors;

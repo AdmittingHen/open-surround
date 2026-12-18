@@ -558,6 +558,8 @@ mod tests {
             y: 0.0,
             width: 1920.0,
             height: 1080.0,
+            around: None,
+            diagonal_in: presets::mix::DEFAULT_DIAGONAL_IN,
         };
         s.monitors.monitors = vec![pos("DP-1", 0.0), pos("DP-2", 1920.0)];
         s.monitors.front = Some("DP-1".into());

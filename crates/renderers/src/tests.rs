@@ -413,6 +413,7 @@ fn placed(az: f32) -> crate::Placement {
         azimuth_deg: az,
         elevation_deg: 0.0,
         width_deg: 20.0,
+        level: 1.0,
     }
 }
 
@@ -441,6 +442,33 @@ fn placement_moves_the_sound_toward_its_screen() {
         (0.7..1.4).contains(&ratio[1]),
         "centre stays balanced: {ratio:?}"
     );
+}
+
+#[test]
+fn a_farther_screen_is_quieter_and_one_behind_sounds_behind() {
+    // Quiet enough that the limiter stays out of it.
+    let input = multichannel(&[Channel::FrontLeft, Channel::FrontRight], 48_000, 0.03);
+    let level = |p: crate::Placement| {
+        let mut e = engine(dry());
+        e.set_placement(Some(p));
+        let (out, _) = run(&mut e, &input);
+        energy(&out[out.len() / 2..])
+    };
+    let near = level(placed(60.0));
+    let far = level(crate::Placement {
+        level: 0.5,
+        ..placed(60.0)
+    });
+    let db = 10.0 * (far / near).log10();
+    assert!((db + 6.0).abs() < 0.5, "half level = -6 dB, got {db:.2}");
+    // Behind-left still favours the left ear.
+    let mut e = engine(dry());
+    e.set_placement(Some(placed(150.0)));
+    let (out, _) = run(&mut e, &input);
+    let half = out.len() / 2;
+    let l = energy(&channel(&out[half..], 2, 0));
+    let r = energy(&channel(&out[half..], 2, 1));
+    assert!(l > 1.5 * r, "behind-left is on the left: {l} vs {r}");
 }
 
 #[test]

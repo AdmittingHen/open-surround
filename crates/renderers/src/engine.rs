@@ -533,6 +533,10 @@ impl Engine {
                 unreachable!("at least two slots")
             };
             stereo_downmix(&self.inputs, b, l, r);
+            let level = self.placement.map_or(1.0, |p| p.clamped().level);
+            if (level - 1.0).abs() > 1e-4 {
+                l.iter_mut().chain(r.iter_mut()).for_each(|s| *s *= level);
+            }
             for f in &mut self.feeds[2..] {
                 f.iter_mut().for_each(|s| *s = 0.0);
             }

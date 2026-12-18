@@ -108,6 +108,7 @@ fn placement_changes_and_placed_processing_never_allocate() {
             azimuth_deg: 60.0,
             elevation_deg: 20.0,
             width_deg: 25.0,
+            level: 0.7,
         };
         // Filters are built off the audio thread, then installed on it.
         let filters = e.filter_builder().build_placed(p);

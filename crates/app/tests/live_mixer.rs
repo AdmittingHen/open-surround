@@ -130,6 +130,8 @@ fn an_app_shows_up_in_the_mixer_and_follows_its_volume() {
         y: 0.0,
         width: 1920.0,
         height: 1080.0,
+        around: None,
+        diagonal_in: presets::mix::DEFAULT_DIAGONAL_IN,
     };
     settings.monitors.monitors = vec![pos("front", 0.0), pos("right", 1920.0)];
     settings.monitors.front = Some("front".into());

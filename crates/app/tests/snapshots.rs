@@ -607,3 +607,57 @@ fn per_app_notices() {
     app.per_app = false;
     assert!(app_issues(&app).is_empty());
 }
+
+/// Screens dragged around you: behind, beside, farther away.
+#[test]
+fn screens_around_you() {
+    let mut app = rich_app();
+    app.screen = Screen::Screens;
+    // The left portrait screen beside you, the side screen behind-right
+    // and farther away; the front screen only moves in distance.
+    let _ = app.update(Message::MonitorAround("HDMI-A-1".into(), 92.4, 0.62));
+    let _ = app.update(Message::MonitorAround("DP-2".into(), -135.0, 1.4));
+    let _ = app.update(Message::MonitorAround("DP-1".into(), 40.0, 0.8));
+    let _ = app.update(Message::MonitorDiagonal("DP-2".into(), 32.0));
+    let l = &app.settings.monitors;
+    let a = |id: &str| l.around_of(id).expect("placed");
+    assert_eq!(a("DP-1").azimuth_deg, 0.0, "front stays straight ahead");
+    assert!((a("DP-1").distance_m - 0.8).abs() < 1e-6);
+    assert_eq!(a("HDMI-A-1").azimuth_deg, 92.0, "whole degrees");
+    assert!((a("HDMI-A-1").distance_m - 0.6).abs() < 1e-6, "5 cm steps");
+    let behind = l.placement_for("DP-2").expect("placed");
+    assert!((behind.azimuth_deg + 135.0).abs() < 1e-3);
+    assert!(behind.level < 1.0, "farther than the front screen");
+    app.monitor_selected = Some("DP-2".into());
+    capture(&app, "screen-screens-around");
+    // The whole page, to see the circle.
+    {
+        let mut ui = Simulator::with_size(
+            IcedSettings::default(),
+            iced::Size::new(SIZE.width, 2400.0),
+            app.view(),
+        );
+        let snap = ui.snapshot(&Theme::Dark).expect("render");
+        assert!(
+            snap.matches_image(out_dir().join("screen-screens-around-full.png"))
+                .expect("png")
+        );
+    }
+
+    let _ = app.update(Message::MonitorAroundClear(Some("DP-2".into())));
+    assert!(
+        app.settings
+            .monitors
+            .monitors
+            .iter()
+            .any(|m| m.id == "DP-2" && m.around.is_none())
+    );
+    let _ = app.update(Message::MonitorAroundClear(None));
+    assert!(
+        app.settings
+            .monitors
+            .monitors
+            .iter()
+            .all(|m| m.around.is_none())
+    );
+}

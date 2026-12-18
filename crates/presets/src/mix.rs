@@ -125,11 +125,73 @@ pub struct MonitorPos {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// Where it stands around you, once placed on the "Around you" circle
+    /// (`None` = worked out from the flat arrangement).
+    #[serde(default)]
+    pub around: Option<Around>,
+    /// Screen size (diagonal, inches): with the distance, how wide it
+    /// looks from where you sit.
+    #[serde(default = "default_diagonal")]
+    pub diagonal_in: f32,
+}
+
+/// A monitor's direction and distance from the listener, seen from above.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Around {
+    /// Degrees from straight ahead; positive = to your left, ±180 = behind.
+    pub azimuth_deg: f32,
+    /// Metres from your head to the screen.
+    pub distance_m: f32,
+}
+
+/// Distance assumed for screens never placed on the circle (a desk).
+pub const DEFAULT_DISTANCE_M: f32 = 0.7;
+pub const DEFAULT_DIAGONAL_IN: f32 = 27.0;
+/// Nearest and farthest a screen can be placed.
+pub const MIN_DISTANCE_M: f32 = 0.3;
+pub const MAX_DISTANCE_M: f32 = 4.0;
+
+fn default_diagonal() -> f32 {
+    DEFAULT_DIAGONAL_IN
+}
+
+impl Around {
+    pub fn clamped(self) -> Self {
+        let az = if self.azimuth_deg.is_finite() {
+            // Wrap into -180..=180.
+            let a = (self.azimuth_deg + 180.0).rem_euclid(360.0) - 180.0;
+            if a <= -180.0 { 180.0 } else { a }
+        } else {
+            0.0
+        };
+        let d = if self.distance_m.is_finite() {
+            self.distance_m.clamp(MIN_DISTANCE_M, MAX_DISTANCE_M)
+        } else {
+            DEFAULT_DISTANCE_M
+        };
+        Self {
+            azimuth_deg: az,
+            distance_m: d,
+        }
+    }
 }
 
 impl MonitorPos {
     fn center(&self) -> (f32, f32) {
         (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+
+    /// Physical width and height (metres) from the diagonal and the
+    /// pixel aspect ratio.
+    pub fn size_m(&self) -> (f32, f32) {
+        let aspect = (self.width / self.height.max(1.0)).max(0.1);
+        let diag = self.diagonal_in.max(1.0) * 0.0254;
+        let h = diag / (1.0 + aspect * aspect).sqrt();
+        (h * aspect, h)
+    }
+
+    pub fn distance_m(&self) -> f32 {
+        self.around.map_or(DEFAULT_DISTANCE_M, |a| a.distance_m)
     }
 }
 
@@ -170,8 +232,29 @@ impl MonitorLayout {
             m.y = fix(m.y, 0.0);
             m.width = fix(m.width, 1920.0).max(1.0);
             m.height = fix(m.height, 1080.0).max(1.0);
+            m.diagonal_in = fix(m.diagonal_in, DEFAULT_DIAGONAL_IN).clamp(10.0, 120.0);
+            m.around = m.around.map(Around::clamped);
         }
         self
+    }
+
+    /// Where monitor `id` stands around you: as placed on the circle, or
+    /// worked out from the flat arrangement (front = straight ahead).
+    pub fn around_of(&self, id: &str) -> Option<Around> {
+        let m = self.monitors.iter().find(|m| m.id == id)?;
+        if let Some(a) = m.around {
+            return Some(a);
+        }
+        let front = self.front_monitor()?;
+        let az = if front.id == id {
+            0.0
+        } else {
+            self.flat_placement(m, front).azimuth_deg
+        };
+        Some(Around {
+            azimuth_deg: az,
+            distance_m: DEFAULT_DISTANCE_M,
+        })
     }
 
     /// The front monitor.
@@ -193,6 +276,38 @@ impl MonitorLayout {
             return None;
         }
         let m = self.monitors.iter().find(|m| m.id == id)?;
+        Some(match m.around {
+            Some(a) => Self::physical_placement(m, front, a),
+            None => self.flat_placement(m, front),
+        })
+    }
+
+    /// A monitor placed around you: its real direction, how wide it looks
+    /// from that distance, its height above or below the front screen, and
+    /// a level for being nearer or farther than the front screen.
+    fn physical_placement(m: &MonitorPos, front: &MonitorPos, a: Around) -> Placement {
+        let a = a.clamped();
+        let d = a.distance_m;
+        let (w_m, h_m) = m.size_m();
+        let (_, fh_m) = front.size_m();
+        // Metres per pixel, averaged over the two screens.
+        let mpp = (h_m / m.height.max(1.0) + fh_m / front.height.max(1.0)) / 2.0;
+        let (_, fy) = front.center();
+        let (_, y) = m.center();
+        // Canvas y grows downward; elevation positive = up.
+        let up_m = (fy - y) * mpp;
+        Placement {
+            azimuth_deg: a.azimuth_deg,
+            elevation_deg: up_m.atan2(d).to_degrees(),
+            width_deg: (2.0 * (w_m / 2.0).atan2(d).to_degrees()).clamp(4.0, 90.0),
+            level: (front.distance_m() / d).clamp(0.5, 1.5),
+        }
+        .clamped()
+    }
+
+    /// A monitor from the flat arrangement: offsets from the front screen
+    /// scaled so the farthest lands at the spread angle.
+    fn flat_placement(&self, m: &MonitorPos, front: &MonitorPos) -> Placement {
         let unit = front.width.max(1.0);
         let (fx, fy) = front.center();
         // Degrees per front-monitor width: the farthest monitor centre
@@ -207,16 +322,15 @@ impl MonitorLayout {
             .fold(1.0f32, f32::max);
         let k = self.spread_deg / farthest;
         let (x, y) = m.center();
-        Some(
-            Placement {
-                // Canvas x grows to the right; azimuth positive = left.
-                azimuth_deg: -(x - fx) / unit * k,
-                // Canvas y grows downward; elevation positive = up.
-                elevation_deg: -(y - fy) / unit * k,
-                width_deg: (m.width / unit * k * 0.8).clamp(10.0, 60.0),
-            }
-            .clamped(),
-        )
+        Placement {
+            // Canvas x grows to the right; azimuth positive = left.
+            azimuth_deg: -(x - fx) / unit * k,
+            // Canvas y grows downward; elevation positive = up.
+            elevation_deg: -(y - fy) / unit * k,
+            width_deg: (m.width / unit * k * 0.8).clamp(10.0, 60.0),
+            level: 1.0,
+        }
+        .clamped()
     }
 }
 
@@ -316,6 +430,8 @@ mod tests {
             y,
             width: 1920.0,
             height: 1080.0,
+            around: None,
+            diagonal_in: DEFAULT_DIAGONAL_IN,
         }
     }
 
@@ -391,5 +507,67 @@ mod tests {
         assert_eq!(back.clone().clamped().volume, 1.0);
         assert_eq!(back.profile, m.profile);
         assert_eq!(back.monitor, m.monitor);
+    }
+
+    #[test]
+    fn screens_placed_around_you() {
+        let mut l = MonitorLayout {
+            monitors: vec![
+                mon("front", 0.0, 0.0),
+                mon("left", -1920.0, 0.0),
+                mon("back", 1920.0, 0.0),
+            ],
+            front: Some("front".into()),
+            ..MonitorLayout::default()
+        };
+        // Not on the circle yet: from the flat arrangement, at desk distance.
+        let flat = l.around_of("left").expect("left");
+        assert!(flat.azimuth_deg > 10.0);
+        assert!((flat.distance_m - DEFAULT_DISTANCE_M).abs() < 1e-6);
+        assert_eq!(l.around_of("front").expect("front").azimuth_deg, 0.0);
+
+        // Behind you, and farther away than the front screen.
+        l.monitors[2].around = Some(Around {
+            azimuth_deg: 190.0,
+            distance_m: 1.4,
+        });
+        l.monitors[1].around = Some(Around {
+            azimuth_deg: 90.0,
+            distance_m: 0.7,
+        });
+        let l = l.clamped();
+        let back = l.placement_for("back").expect("back");
+        assert!(
+            (back.azimuth_deg + 170.0).abs() < 1e-3,
+            "wrapped: {}",
+            back.azimuth_deg
+        );
+        let left = l.placement_for("left").expect("left");
+        assert!((left.azimuth_deg - 90.0).abs() < 1e-3);
+        // A 27" 16:9 screen is ~0.6 m wide: ~46° at 0.7 m, ~24° at 1.4 m.
+        assert!((left.width_deg - 46.0).abs() < 2.0, "{}", left.width_deg);
+        assert!((back.width_deg - 24.0).abs() < 2.0, "{}", back.width_deg);
+        assert!(back.level < left.level, "farther is quieter");
+        assert!(
+            (left.level - 1.0).abs() < 1e-3,
+            "same distance as the front"
+        );
+        assert!(back.elevation_deg.abs() < 1e-3, "same height as the front");
+    }
+
+    #[test]
+    fn a_screen_above_looks_up() {
+        let mut l = MonitorLayout {
+            monitors: vec![mon("front", 0.0, 0.0), mon("top", 0.0, -1080.0)],
+            front: Some("front".into()),
+            ..MonitorLayout::default()
+        };
+        l.monitors[1].around = Some(Around {
+            azimuth_deg: 0.0,
+            distance_m: 0.7,
+        });
+        let p = l.placement_for("top").expect("top");
+        // A 27" screen is ~0.34 m tall: its centre is ~0.34 m up, at 0.7 m.
+        assert!((p.elevation_deg - 25.6).abs() < 2.0, "{}", p.elevation_deg);
     }
 }

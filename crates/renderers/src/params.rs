@@ -357,6 +357,13 @@ pub struct Placement {
     pub azimuth_deg: f32,
     pub elevation_deg: f32,
     pub width_deg: f32,
+    /// Level for the screen's distance (1 = as loud as the front screen).
+    #[serde(default = "unity")]
+    pub level: f32,
+}
+
+fn unity() -> f32 {
+    1.0
 }
 
 impl Placement {
@@ -368,6 +375,7 @@ impl Placement {
             azimuth_deg: fix(self.azimuth_deg, -180.0, 180.0, 0.0),
             elevation_deg: fix(self.elevation_deg, -45.0, 80.0, 0.0),
             width_deg: fix(self.width_deg, 2.0, 90.0, 30.0),
+            level: fix(self.level, 0.25, 2.0, 1.0),
         }
     }
 

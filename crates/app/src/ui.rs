@@ -84,6 +84,7 @@ choice!(ProfilePick, (ProfileChoice, String), |p| p.1.clone());
 choice!(MonitorPick, (MonitorChoice, String), |p| p.1.clone());
 choice!(NamePick, String, |n| n.clone());
 choice!(SizePick, (f32, f32), |s| format!("{:.0} × {:.0}", s.0, s.1));
+choice!(DiagonalPick, f32, |d| format!("{d}\""));
 
 // ---------------------------------------------------------------- shell
 
@@ -991,6 +992,267 @@ impl canvas::Program<Message> for Arrangement<'_> {
     }
 }
 
+/// Top-down view of the listener with every screen as a dot: drag a dot
+/// to where that screen really is, all the way round, near or far.
+struct AroundYou<'a> {
+    layout: &'a presets::mix::MonitorLayout,
+    selected: Option<&'a str>,
+}
+
+#[derive(Default)]
+struct CircleState {
+    dragging: Option<String>,
+}
+
+impl AroundYou<'_> {
+    /// Metres shown from the centre to the edge.
+    fn range_m(&self) -> f32 {
+        self.layout
+            .monitors
+            .iter()
+            .filter_map(|m| self.layout.around_of(&m.id))
+            .map(|a| a.distance_m * 1.15)
+            .fold(2.0f32, f32::max)
+            .min(presets::mix::MAX_DISTANCE_M * 1.05)
+    }
+
+    fn geometry(&self, size: iced::Size) -> (Point, f32) {
+        let c = Point::new(size.width / 2.0, size.height / 2.0);
+        let r = (size.width.min(size.height) / 2.0 - 22.0).max(10.0);
+        (c, r / self.range_m())
+    }
+
+    fn to_point(c: Point, scale: f32, a: presets::mix::Around) -> Point {
+        let rad = a.azimuth_deg.to_radians();
+        // Up = straight ahead; azimuth positive = to your left.
+        Point::new(
+            c.x - rad.sin() * a.distance_m * scale,
+            c.y - rad.cos() * a.distance_m * scale,
+        )
+    }
+
+    fn from_point(c: Point, scale: f32, p: Point) -> (f32, f32) {
+        let (dx, dy) = (p.x - c.x, p.y - c.y);
+        let az = (-dx).atan2(-dy).to_degrees();
+        (az, (dx.hypot(dy) / scale).max(presets::mix::MIN_DISTANCE_M))
+    }
+}
+
+impl canvas::Program<Message> for AroundYou<'_> {
+    type State = CircleState;
+
+    fn update(
+        &self,
+        state: &mut CircleState,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Mouse(ev) = event else {
+            return None;
+        };
+        let (c, scale) = self.geometry(bounds.size());
+        match ev {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let p = cursor.position_in(bounds)?;
+                let hit = self
+                    .layout
+                    .monitors
+                    .iter()
+                    .filter_map(|m| Some((m, self.layout.around_of(&m.id)?)))
+                    .map(|(m, a)| (m, Self::to_point(c, scale, a).distance(p)))
+                    .filter(|(_, d)| *d < 16.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(m, _)| m.id.clone());
+                state.dragging.clone_from(&hit);
+                Some(canvas::Action::publish(Message::MonitorSelect(hit)).and_capture())
+            }
+            mouse::Event::CursorMoved { .. } => {
+                let id = state.dragging.clone()?;
+                let p = cursor.position()?;
+                let (az, d) =
+                    Self::from_point(c, scale, Point::new(p.x - bounds.x, p.y - bounds.y));
+                Some(canvas::Action::publish(Message::MonitorAround(id, az, d)).and_capture())
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                state.dragging.take()?;
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &CircleState,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let palette = theme.extended_palette();
+        let (c, scale) = self.geometry(bounds.size());
+        let faint = palette.background.strong.color;
+        let label = |frame: &mut Frame, content: String, at: Point, size: f32, color: Color| {
+            frame.fill_text(canvas::Text {
+                content,
+                position: at,
+                color,
+                size: iced::Pixels(size),
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        };
+        // Distance rings every half metre.
+        let range = self.range_m();
+        let mut r = 0.5f32;
+        while r <= range + 1e-3 {
+            frame.stroke(
+                &Path::circle(c, r * scale),
+                Stroke::default().with_color(faint).with_width(1.0),
+            );
+            label(
+                &mut frame,
+                format!("{r:.1} m"),
+                Point::new(c.x + r * scale - 16.0, c.y - 8.0),
+                11.0,
+                faint,
+            );
+            r += 0.5;
+        }
+        // Front / behind guide and the listener (nose = straight ahead).
+        frame.stroke(
+            &Path::line(
+                Point::new(c.x, c.y - range * scale),
+                Point::new(c.x, c.y + range * scale),
+            ),
+            Stroke::default().with_color(faint).with_width(1.0),
+        );
+        label(
+            &mut frame,
+            "Front".into(),
+            Point::new(c.x, c.y - range * scale - 10.0),
+            12.0,
+            faint,
+        );
+        label(
+            &mut frame,
+            "Behind".into(),
+            Point::new(c.x, c.y + range * scale + 10.0),
+            12.0,
+            faint,
+        );
+        let head = palette.background.base.text;
+        frame.fill(&Path::circle(c, 11.0), head);
+        frame.fill(
+            &Path::new(|b| {
+                b.move_to(Point::new(c.x - 5.0, c.y - 9.0));
+                b.line_to(Point::new(c.x, c.y - 17.0));
+                b.line_to(Point::new(c.x + 5.0, c.y - 9.0));
+                b.close();
+            }),
+            head,
+        );
+        let front = self.layout.front_monitor().map(|m| m.id.as_str());
+        for m in &self.layout.monitors {
+            let Some(a) = self.layout.around_of(&m.id) else {
+                continue;
+            };
+            let p = Self::to_point(c, scale, a);
+            // The screen itself: a bar its real width, facing you.
+            let (w_m, _) = m.size_m();
+            let rad = a.azimuth_deg.to_radians();
+            let (tx, ty) = (
+                rad.cos() * w_m / 2.0 * scale,
+                -rad.sin() * w_m / 2.0 * scale,
+            );
+            let is_front = front == Some(m.id.as_str());
+            let selected = self.selected == Some(m.id.as_str());
+            let color = if is_front {
+                palette.primary.strong.color
+            } else if m.around.is_some() {
+                Color::from_rgb8(0x8a, 0xb4, 0xf8)
+            } else {
+                faint
+            };
+            frame.stroke(
+                &Path::line(
+                    Point::new(p.x - tx, p.y - ty),
+                    Point::new(p.x + tx, p.y + ty),
+                ),
+                Stroke::default().with_color(color).with_width(4.0),
+            );
+            frame.fill(&Path::circle(p, if selected { 9.0 } else { 7.0 }), color);
+            if selected {
+                frame.stroke(
+                    &Path::circle(p, 12.0),
+                    Stroke::default()
+                        .with_color(palette.primary.strong.color)
+                        .with_width(2.0),
+                );
+            }
+            // Outside the screen, away from you; side labels start at
+            // the screen and run outward.
+            let (sx, sy) = (-rad.sin(), -rad.cos());
+            let align = if sx < -0.4 {
+                iced::widget::text::Alignment::Right
+            } else if sx > 0.4 {
+                iced::widget::text::Alignment::Left
+            } else {
+                iced::widget::text::Alignment::Center
+            };
+            frame.fill_text(canvas::Text {
+                content: m.name.clone(),
+                position: Point::new(p.x + sx * 22.0, p.y + sy * 22.0),
+                color: palette.background.base.text,
+                size: iced::Pixels(12.0),
+                align_x: align,
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &CircleState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.dragging.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        let Some(p) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        let (c, scale) = self.geometry(bounds.size());
+        let near = self.layout.monitors.iter().any(|m| {
+            self.layout
+                .around_of(&m.id)
+                .is_some_and(|a| Self::to_point(c, scale, a).distance(p) < 16.0)
+        });
+        if near {
+            mouse::Interaction::Grab
+        } else {
+            mouse::Interaction::default()
+        }
+    }
+}
+
+/// "1.20 m, 35° to your left".
+fn where_around(a: presets::mix::Around) -> String {
+    let side = match a.azimuth_deg {
+        x if x.abs() <= 0.5 => "straight ahead".to_owned(),
+        x if (x.abs() - 180.0).abs() <= 0.5 => "straight behind".to_owned(),
+        x if x > 0.0 => format!("{x:.0}° to your left"),
+        x => format!("{:.0}° to your right", -x),
+    };
+    format!("{:.2} m away, {side}", a.distance_m)
+}
+
 /// "35° left, 10° up".
 fn direction(p: renderers::Placement) -> String {
     let side = match p.azimuth_deg {
@@ -1024,23 +1286,50 @@ fn screens(app: &App) -> Element<'_, Message> {
     .width(Length::Fill)
     .height(320);
 
+    let around = canvas::Canvas::new(AroundYou {
+        layout: l,
+        selected: app.monitor_selected.as_deref(),
+    })
+    .width(Length::Fill)
+    .height(420);
+
     let mut body = column![title("Screens")].spacing(14);
     if let Some(note) = &app.mixer_note {
         body = body.push(section("Not available in this mode", text(note.as_str())));
     }
-    let body = body.push(column![
-        text(status).size(13),
-        toggler(l.enabled)
-            .label("Play apps from their screen")
-            .on_toggle(Message::MonitorsEnabled),
-        container(arrangement)
-            .style(container::rounded_box)
-            .width(Length::Fill),
-        text("Drag screens to match where they sit around you. Apps on the straight-ahead screen, and apps with no window, keep full surround.")
-            .size(12),
-    ]
-    .spacing(14));
-    let mut body = body;
+    body = body.push(
+        column![
+            text(status).size(13),
+            toggler(l.enabled)
+                .label("Play apps from their screen")
+                .on_toggle(Message::MonitorsEnabled),
+            text("Apps on the straight-ahead screen, and apps with no window, keep full surround.")
+                .size(12),
+        ]
+        .spacing(10),
+    );
+    body = body.push(section(
+        "Arrangement",
+        column![
+            container(arrangement)
+                .style(container::rounded_box)
+                .width(Length::Fill),
+            text("Which screen is which, as on your desk: drag them side by side, above or below each other. Height here sets how high a screen sounds.")
+                .size(12),
+        ]
+        .spacing(8),
+    ));
+    body = body.push(section(
+        "Around you",
+        column![
+            container(around)
+                .style(container::rounded_box)
+                .width(Length::Fill),
+            text("Seen from above, you in the middle. Drag each screen to where it really is, beside or even behind you, and as near or far as it sits. Its distance and size set how wide and how loud it sounds. Screens you haven't moved here (grey) follow the arrangement above.")
+                .size(12),
+        ]
+        .spacing(8),
+    ));
 
     let selected = app
         .monitor_selected
@@ -1060,6 +1349,18 @@ fn screens(app: &App) -> Element<'_, Message> {
         ]
         .spacing(10)
         .align_y(Alignment::Center);
+        let diagonals: Vec<DiagonalPick> = [
+            13.0, 15.6, 17.0, 21.5, 24.0, 27.0, 32.0, 34.0, 38.0, 42.0, 48.0, 55.0, 65.0, 77.0,
+        ]
+        .into_iter()
+        .map(DiagonalPick)
+        .collect();
+        let i0 = id.clone();
+        controls = controls.push(text("Screen size")).push(pick_list(
+            diagonals,
+            Some(DiagonalPick(m.diagonal_in)),
+            move |d| Message::MonitorDiagonal(i0.clone(), d.0),
+        ));
         if !connected {
             let sizes: Vec<SizePick> = [
                 (1920.0, 1080.0),
@@ -1073,7 +1374,7 @@ fn screens(app: &App) -> Element<'_, Message> {
             .collect();
             let i1 = id.clone();
             controls = controls
-                .push(text("Size"))
+                .push(text("Pixels"))
                 .push(pick_list(
                     sizes,
                     Some(SizePick((m.width, m.height))),
@@ -1085,7 +1386,43 @@ fn screens(app: &App) -> Element<'_, Message> {
                         .on_press(Message::MonitorRemove(id.clone())),
                 );
         }
-        body = body.push(section(m.name.as_str(), controls));
+        let mut info = column![controls].spacing(10);
+        if let Some(a) = l.around_of(&m.id) {
+            let mut line = row![
+                text(format!(
+                    "{}{}",
+                    where_around(a),
+                    if m.around.is_some() {
+                        ""
+                    } else {
+                        " (from the arrangement)"
+                    }
+                ))
+                .size(13)
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center);
+            if let Some(p) = l.placement_for(&m.id) {
+                line = line.push(
+                    text(format!(
+                        "Sounds {}, {:.0}° wide, {:+.1} dB",
+                        direction(p),
+                        p.width_deg,
+                        20.0 * p.level.max(1e-6).log10()
+                    ))
+                    .size(13),
+                );
+            }
+            if m.around.is_some() {
+                line = line.push(
+                    button(text("Follow the arrangement again"))
+                        .style(button::text)
+                        .on_press(Message::MonitorAroundClear(Some(id.clone()))),
+                );
+            }
+            info = info.push(line);
+        }
+        body = body.push(section(m.name.as_str(), info));
     }
 
     body = body.push(section(
@@ -1099,7 +1436,7 @@ fn screens(app: &App) -> Element<'_, Message> {
                     step: 1.0,
                     unit: "°",
                     scale: 1.0,
-                    help: "How far round the farthest screen's centre sits.",
+                    help: "For screens not placed around you: how far round the farthest one sits.",
                 },
                 l.spread_deg,
                 Message::MonitorSpread
@@ -1109,6 +1446,14 @@ fn screens(app: &App) -> Element<'_, Message> {
                 button(text("Reset to the desktop's arrangement"))
                     .style(button::secondary)
                     .on_press_maybe((!app.detected.is_empty()).then_some(Message::MonitorsReset)),
+                button(text("Clear the around-you positions"))
+                    .style(button::secondary)
+                    .on_press_maybe(
+                        l.monitors
+                            .iter()
+                            .any(|m| m.around.is_some())
+                            .then_some(Message::MonitorAroundClear(None))
+                    ),
             ]
             .spacing(10),
         ]
