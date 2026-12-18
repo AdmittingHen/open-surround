@@ -21,10 +21,14 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.v.outputs.version }}
+      # "-beta" for builds from the beta branch, so the two never mix.
+      suffix: ${{ steps.v.outputs.suffix }}
     steps:
       - uses: actions/checkout@v4
       - id: v
-        run: echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.ref }}" = "refs/heads/beta" ]; then echo "suffix=-beta" >> "$GITHUB_OUTPUT"; else echo "suffix=" >> "$GITHUB_OUTPUT"; fi
 
   linux:
     needs: version
@@ -81,7 +85,7 @@ jobs:
           test -x squashfs-root/AppRun
       - uses: actions/upload-artifact@v4
         with:
-          name: installers-linux
+          name: installers-linux${{ needs.version.outputs.suffix }}
           path: dist/linux/*
 
   flatpak:
@@ -99,7 +103,7 @@ jobs:
           python3 /tmp/gen.py Cargo.lock -o packaging/linux/flatpak/cargo-sources.json
       - uses: flathub-infra/flatpak-github-actions/flatpak-builder@master
         with:
-          bundle: Open-Surround-${{ needs.version.outputs.version }}-x86_64.flatpak
+          bundle: Open-Surround-${{ needs.version.outputs.version }}${{ needs.version.outputs.suffix }}-x86_64.flatpak
           manifest-path: packaging/linux/flatpak/org.bennas.opensurround.yml
           cache-key: flatpak-builder-${{ github.sha }}
           upload-artifact: true
@@ -123,13 +127,13 @@ jobs:
             pacman -Syu --noconfirm --needed base-devel git rust python libpulse libxkbcommon wayland libx11 hicolor-icon-theme
             git config --system --add safe.directory "*"
             useradd -m builder
-            cp -r /repo/packaging/linux/arch /home/builder/pkg && chown -R builder /home/builder/pkg
+            cp -r /repo/packaging/linux/arch${{ needs.version.outputs.suffix }} /home/builder/pkg && chown -R builder /home/builder/pkg
             cd /home/builder/pkg
             sed -i "s|^source=.*|source=(\"open-surround::git+file:///repo#commit=${{ github.sha }}\")|" PKGBUILD
             su builder -c "makepkg --noconfirm"
-            pacman -U --noconfirm open-surround-git-*.pkg.tar.zst
+            pacman -U --noconfirm open-surround*-git-*.pkg.tar.zst
             test -x /usr/bin/open-surround
-            pacman -R --noconfirm open-surround-git
+            pacman -R --noconfirm open-surround${{ needs.version.outputs.suffix }}-git
             test ! -e /usr/bin/open-surround'
 
   windows-driver:
@@ -204,7 +208,7 @@ jobs:
           if (Test-Path "C:\Program Files\Open Surround\open-surround.exe") { throw "msi not removed" }
       - uses: actions/upload-artifact@v4
         with:
-          name: installers-windows
+          name: installers-windows${{ needs.version.outputs.suffix }}
           path: dist/windows/*
 
   macos:
@@ -247,7 +251,7 @@ jobs:
           test ! -e /Library/Audio/Plug-Ins/HAL/OpenSurround.driver
       - uses: actions/upload-artifact@v4
         with:
-          name: installers-macos
+          name: installers-macos${{ needs.version.outputs.suffix }}
           path: dist/macos/*
 
   release:
@@ -265,3 +269,33 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "Open Surround ${GITHUB_REF_NAME}" --generate-notes
+
+  # The beta branch keeps one rolling pre-release, "beta", with the newest
+  # beta installers (main's stay as run artifacts; tags make releases).
+  beta-release:
+    if: github.ref == 'refs/heads/beta'
+    needs: [version, linux, windows, macos, arch, flatpak]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish the beta pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          mkdir dist
+          # Installers only (not the driver build), each named as a beta.
+          find artifacts -type f ! -path 'artifacts/windows-driver/*' | while read -r f; do
+            n=$(basename "$f")
+            case "$n" in *-beta*) ;; *) n="${n/$VERSION/$VERSION-beta}" ;; esac
+            cp "$f" "dist/$n"
+          done
+          ls -l dist
+          gh release delete beta --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+          gh release create beta dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Open Surround beta ($VERSION, ${GITHUB_SHA::7})" \
+            --notes "Rolling beta built from the beta branch at ${GITHUB_SHA::7}. Replaced on every push to beta. Arch: packaging/linux/arch-beta (open-surround-beta-git)."
