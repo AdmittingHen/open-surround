@@ -675,3 +675,40 @@ fn screens_around_you() {
             .all(|m| m.around.is_none())
     );
 }
+
+/// Mono on a side screen is placed there (no notice); each app has its own
+/// bypass switches.
+#[test]
+fn mono_on_a_screen_and_bypass_switches() {
+    use open_surround::{AppIssue, BypassPart, app_issues};
+    let mut app = rich_app();
+    app.per_app = true;
+    let mono = |screen: Option<&str>| MixerRow {
+        id: "radio".into(),
+        name: "Radio".into(),
+        playing: true,
+        peak: 0.3,
+        layout: Some(Layout::Stereo),
+        mono: true,
+        screen: screen.map(str::to_owned),
+        ..MixerRow::default()
+    };
+    app.mixer_rows = vec![mono(Some("DP-2"))];
+    assert!(app_issues(&app).is_empty(), "placed mono is supported");
+    app.mixer_rows = vec![mono(None)];
+    assert_eq!(app_issues(&app)[0].1, AppIssue::Mono, "centred mono");
+
+    let _ = app.update(Message::MixBypass("radio".into(), BypassPart::Eq, true));
+    let _ = app.update(Message::MixBypass(
+        "radio".into(),
+        BypassPart::Placement,
+        true,
+    ));
+    let b = app.settings.app_mix("radio").bypass;
+    assert!(b.eq && b.placement && !b.surround && !b.dynamic);
+    let _ = app.update(Message::MixBypass("radio".into(), BypassPart::Eq, false));
+    assert!(!app.settings.app_mix("radio").bypass.eq);
+    app.mixer_rows = vec![mono(Some("DP-2"))];
+    app.screen = Screen::Mixer;
+    capture(&app, "screen-mixer-bypass");
+}

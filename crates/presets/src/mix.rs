@@ -86,9 +86,12 @@ pub struct AppMix {
     /// 0.0–1.0.
     pub volume: f32,
     pub profile: ProfileChoice,
-    /// Send the app's audio unprocessed to the real output.
+    /// Send the app's audio unprocessed to the real output (bypasses
+    /// everything, screen placement included).
     pub passthrough: bool,
     pub monitor: MonitorChoice,
+    /// Individual stages this app skips (when not on pass-through).
+    pub bypass: renderers::Bypass,
 }
 
 impl Default for AppMix {
@@ -98,6 +101,7 @@ impl Default for AppMix {
             profile: ProfileChoice::Auto,
             passthrough: false,
             monitor: MonitorChoice::Auto,
+            bypass: renderers::Bypass::default(),
         }
     }
 }

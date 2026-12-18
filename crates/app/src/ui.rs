@@ -721,7 +721,7 @@ fn mixer(app: &App) -> Element<'_, Message> {
             };
             format!("Playing{what}{screen}")
         };
-        let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id);
+        let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id.clone());
         let issue = crate::app_issues(app)
             .into_iter()
             .find(|(x, _)| x.id == r.id)
@@ -775,14 +775,60 @@ fn mixer(app: &App) -> Element<'_, Message> {
                 i3.clone(),
                 p.0.0
             )),
-            checkbox(mix.passthrough)
-                .label("Pass-through")
-                .on_toggle(move |on| Message::MixPassthrough(i4.clone(), on)),
+            tooltip(
+                checkbox(mix.passthrough)
+                    .label("Pass-through")
+                    .on_toggle(move |on| Message::MixPassthrough(i4.clone(), on)),
+                container(text("Send this app's sound to your output untouched: no surround, EQ or screen placement.").size(13))
+                    .padding(8)
+                    .style(container::rounded_box),
+                tooltip::Position::Top,
+            ),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
+        // Individual bypass switches (all on while on pass-through).
+        let mut bypass_row = row![text("Bypass").size(14)]
+            .spacing(14)
+            .align_y(Alignment::Center);
+        for (part, label, tip) in [
+            (
+                crate::BypassPart::Surround,
+                "Surround",
+                "Play the app's own channels: no virtual surround or room.",
+            ),
+            (
+                crate::BypassPart::Eq,
+                "EQ",
+                "Skip the parametric EQ for this app.",
+            ),
+            (
+                crate::BypassPart::Dynamic,
+                "Dynamic EQ",
+                "Skip the dynamic EQ preset for this app.",
+            ),
+            (
+                crate::BypassPart::Placement,
+                "Screen placement",
+                "Keep full surround on any screen.",
+            ),
+        ] {
+            let on = mix.passthrough || part.get(&mix.bypass);
+            let id = id.clone();
+            let mut cb = checkbox(on).label(label).size(16).text_size(14);
+            if !mix.passthrough {
+                cb = cb.on_toggle(move |v| Message::MixBypass(id.clone(), part, v));
+            }
+            bypass_row = bypass_row.push(tooltip(
+                cb,
+                container(text(tip).size(13))
+                    .padding(8)
+                    .style(container::rounded_box),
+                tooltip::Position::Top,
+            ));
+        }
         body = body.push(
-            container(column![header, volume, options].spacing(10))
+            container(column![header, volume, options, bypass_row].spacing(10))
                 .padding(16)
                 .width(Length::Fill)
                 .style(container::rounded_box),

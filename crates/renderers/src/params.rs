@@ -349,6 +349,21 @@ impl LayoutParams {
     }
 }
 
+/// Parts of the processing one app skips (per-app bypass switches).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bypass {
+    /// Surround / virtualisation and room: the app plays as its own
+    /// channels (still placed at its screen unless `placement` is set).
+    pub surround: bool,
+    /// The parametric EQ.
+    pub eq: bool,
+    /// The dynamic EQ preset.
+    pub dynamic: bool,
+    /// Screen placement: the app keeps full surround on any screen.
+    pub placement: bool,
+}
+
 /// Where an app's sound comes from when it is on a side or upper monitor:
 /// its stereo pair, narrowed to `width_deg`, centred at this direction.
 /// Azimuth positive = left (SOFA convention), elevation positive = up.

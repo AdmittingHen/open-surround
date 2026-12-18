@@ -175,6 +175,8 @@ pub struct Engine {
     stopped: Option<ChannelSet>,
     /// Side-monitor placement: stereo rendered at these positions.
     placement: Option<Placement>,
+    /// Stages this app skips.
+    bypass: crate::params::Bypass,
     placed_filters: Option<[EarFilters; 2]>,
 }
 
@@ -225,6 +227,7 @@ impl Engine {
             crossfeed_state: [0.0; 2],
             stopped: None,
             placement: None,
+            bypass: crate::params::Bypass::default(),
             placed_filters: None,
             global,
             cfg,
@@ -384,6 +387,15 @@ impl Engine {
         self.placement
     }
 
+    /// Skip parts of the processing (real-time safe).
+    pub fn set_bypass(&mut self, bypass: crate::params::Bypass) {
+        self.bypass = bypass;
+    }
+
+    pub fn bypass(&self) -> crate::params::Bypass {
+        self.bypass
+    }
+
     /// Change global sliders. Changing the output mode or speaker set changes
     /// [`Engine::output_channels`].
     pub fn set_global(&mut self, global: GlobalParams) {
@@ -521,13 +533,19 @@ impl Engine {
             }
         }
 
-        if det.mono {
+        // Mono isn't interpreted as surround: it passes through untouched,
+        // unless it plays on a side screen, where it is placed there like
+        // any other app (both channels carry it).
+        if det.mono && self.placement.is_none() {
             self.passthrough(output);
             return det;
         }
 
         let layout = det.layout.unwrap_or(Layout::Stereo);
-        if self.placement.is_some() {
+        if self.bypass.surround && self.placement.is_none() {
+            // Surround bypassed: the app's own channels, then EQ below.
+            self.passthrough(output);
+        } else if self.placement.is_some() {
             // Placed at a screen: the app's sound as a stereo pair there.
             let [l, r] = &mut self.feeds[..2] else {
                 unreachable!("at least two slots")
@@ -553,7 +571,9 @@ impl Engine {
             );
         }
 
+        let rendered = !(self.bypass.surround && self.placement.is_none());
         match self.global.output_mode {
+            _ if !rendered => {}
             OutputMode::Headphones | OutputMode::StereoSpeakers => {
                 self.render_binaural(layout);
                 let [l, r] = &mut self.ears;
@@ -575,8 +595,12 @@ impl Engine {
         if self.global.output_mode == OutputMode::Headphones {
             self.headphone_eq.process(output);
         }
-        self.user_eq.process(output);
-        self.dynamic.process(output);
+        if !self.bypass.eq {
+            self.user_eq.process(output);
+        }
+        if !self.bypass.dynamic {
+            self.dynamic.process(output);
+        }
         self.limiter.process_interleaved(output);
         det
     }

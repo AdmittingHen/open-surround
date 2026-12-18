@@ -47,6 +47,35 @@ pub enum Screen {
     Settings,
 }
 
+/// One of an app's bypass switches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BypassPart {
+    Surround,
+    Eq,
+    Dynamic,
+    Placement,
+}
+
+impl BypassPart {
+    pub fn get(self, b: &renderers::Bypass) -> bool {
+        match self {
+            BypassPart::Surround => b.surround,
+            BypassPart::Eq => b.eq,
+            BypassPart::Dynamic => b.dynamic,
+            BypassPart::Placement => b.placement,
+        }
+    }
+
+    pub fn set(self, b: &mut renderers::Bypass, on: bool) {
+        match self {
+            BypassPart::Surround => b.surround = on,
+            BypassPart::Eq => b.eq = on,
+            BypassPart::Dynamic => b.dynamic = on,
+            BypassPart::Placement => b.placement = on,
+        }
+    }
+}
+
 /// A problem with one app's audio, shown as a notice naming the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppIssue {
@@ -87,7 +116,14 @@ pub fn app_issues(app: &App) -> Vec<(&mixer::MixerRow, AppIssue)> {
                 out.push((r, AppIssue::PassthroughImprovable));
             }
         } else if r.mono {
-            out.push((r, AppIssue::Mono));
+            // Mono on a side screen is placed there: that's supported.
+            let placed = r
+                .screen
+                .as_deref()
+                .is_some_and(|s| app.settings.monitors.placement_for(s).is_some());
+            if !placed {
+                out.push((r, AppIssue::Mono));
+            }
         } else if r.nonstandard {
             out.push((r, AppIssue::Nonstandard));
         }
@@ -185,6 +221,7 @@ pub enum Message {
     MixProfile(String, ProfileChoice),
     MixPassthrough(String, bool),
     MixMonitor(String, MonitorChoice),
+    MixBypass(String, BypassPart, bool),
     // Screens (monitor arrangement)
     MonitorSelect(Option<String>),
     /// Canvas drag: monitor id and its new top-left (screen pixels).
@@ -858,6 +895,7 @@ impl App {
             Message::MixProfile(id, c) => self.edit_mix(&id, |m| m.profile = c),
             Message::MixPassthrough(id, on) => self.edit_mix(&id, |m| m.passthrough = on),
             Message::MixMonitor(id, c) => self.edit_mix(&id, |m| m.monitor = c),
+            Message::MixBypass(id, part, on) => self.edit_mix(&id, |m| part.set(&mut m.bypass, on)),
             Message::MonitorSelect(id) => self.monitor_selected = id,
             Message::MonitorMoved(id, x, y) => {
                 if let Some(m) = self

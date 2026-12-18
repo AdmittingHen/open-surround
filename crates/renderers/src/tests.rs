@@ -514,3 +514,83 @@ fn placement_drops_surround_to_a_stereo_pair() {
     let (out, _) = run(&mut e, &input);
     assert!(energy(&channel(&out, n, 5)) > 0.1, "SR used again");
 }
+
+/// Dual mono for 3 s, then the last second's left/right energy.
+fn mono_on(e: &mut Engine) -> (f32, f32, bool) {
+    let frames = 48_000 * 3;
+    let sig = noise(frames, 5, 0.03);
+    let mut input = vec![0.0; frames * 12];
+    for f in 0..frames {
+        input[f * 12] = sig[f];
+        input[f * 12 + 1] = sig[f];
+    }
+    let (out, det) = run(e, &input);
+    let tail = &out[out.len() - 2 * 48_000..];
+    (
+        energy(&channel(tail, 2, 0)),
+        energy(&channel(tail, 2, 1)),
+        det.mono,
+    )
+}
+
+#[test]
+fn mono_on_a_side_screen_comes_from_that_screen() {
+    let mut e = engine(dry());
+    e.set_placement(Some(placed(-70.0)));
+    let (l, r, mono) = mono_on(&mut e);
+    assert!(mono, "still detected as mono");
+    assert!(r > 2.0 * l, "right screen: right ear louder ({l} vs {r})");
+    // Not placed: untouched, centred.
+    let mut e = engine(dry());
+    let (l, r, _) = mono_on(&mut e);
+    assert!((l / r - 1.0).abs() < 1e-3, "centre: {l} vs {r}");
+}
+
+#[test]
+fn bypass_switches_skip_their_stage() {
+    use crate::params::Bypass;
+    let input = multichannel(&[Channel::FrontLeft, Channel::FrontRight], 48_000, 0.03);
+    // A loud EQ boost and its bypass.
+    let eq_on = |bypass: Bypass| {
+        let mut e = engine(dry());
+        e.set_eq(crate::EqSettings {
+            user_eq: Some(eq::ParametricEq {
+                preamp_db: 12.0,
+                ..eq::ParametricEq::default()
+            }),
+            ..crate::EqSettings::default()
+        });
+        e.set_bypass(bypass);
+        let (out, _) = run(&mut e, &input);
+        energy(&out[out.len() / 2..])
+    };
+    let boosted = eq_on(Bypass::default());
+    let skipped = eq_on(Bypass {
+        eq: true,
+        ..Bypass::default()
+    });
+    let db = 10.0 * (boosted / skipped).log10();
+    assert!(
+        (db - 12.0).abs() < 1.5,
+        "EQ bypass skips the +12 dB: {db:.1}"
+    );
+
+    // Surround bypassed: the app's own channels come out unchanged.
+    let mut e = engine(dry());
+    e.set_bypass(Bypass {
+        surround: true,
+        ..Bypass::default()
+    });
+    let (out, _) = run(&mut e, &input);
+    // The limiter's look-ahead delays everything a little.
+    let lag = (0..200)
+        .find(|lag| (24_000..24_100).all(|f| (out[2 * (f + lag)] - input[f * 12]).abs() < 1e-5))
+        .expect("output is the input, delayed");
+    for f in 24_000..40_000 {
+        assert!(
+            (out[2 * (f + lag)] - input[f * 12]).abs() < 1e-5,
+            "frame {f}"
+        );
+        assert!((out[2 * (f + lag) + 1] - input[f * 12 + 1]).abs() < 1e-5);
+    }
+}

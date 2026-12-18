@@ -144,10 +144,16 @@ pub fn effective(settings: &Settings, known: &KnownApps, app: &PlayingApp) -> Se
     settings.with_profile(settings.profile(&name))
 }
 
-fn builder(eff: Settings, rate: u32, placement: Option<Placement>) -> EngineBuilder {
+fn builder(
+    eff: Settings,
+    rate: u32,
+    placement: Option<Placement>,
+    bypass: renderers::Bypass,
+) -> EngineBuilder {
     Box::new(move || {
         let (mut e, _) = crate::platform::build_engine(&eff, rate);
         e.set_eq(crate::platform::eq_settings(&eff, eff.manual_preset));
+        e.set_bypass(bypass);
         if placement.is_some() {
             e.set_placement(placement);
         }
@@ -157,10 +163,11 @@ fn builder(eff: Settings, rate: u32, placement: Option<Placement>) -> EngineBuil
 
 /// The monitor an app sounds from: its mixer choice, else its window.
 fn screen_for(sh: &Shared, pid: Option<u32>, app: &PlayingApp) -> Option<String> {
-    if !sh.settings.monitors.enabled {
+    let mix = sh.settings.app_mix(&app.id);
+    if !sh.settings.monitors.enabled || mix.bypass.placement || mix.passthrough {
         return None;
     }
-    match sh.settings.app_mix(&app.id).monitor {
+    match mix.monitor {
         MonitorChoice::Front => None,
         MonitorChoice::Monitor(id) => Some(id),
         MonitorChoice::Auto => sh.windows.as_ref()?.monitor_for(pid, &app.id),
@@ -262,10 +269,11 @@ impl Mixer {
                         let placement = screen
                             .as_deref()
                             .and_then(|m| sh.settings.monitors.placement_for(m));
+                        let bypass = sh.settings.app_mix(&st.app.id).bypass;
                         t_ctl.add_app(
                             st.key,
                             ring,
-                            builder(eff, rate, placement),
+                            builder(eff, rate, placement, bypass),
                             mix_for(&sh.settings, &st.app),
                         );
                         if !sh.seen.iter().any(|(id, _)| *id == st.app.id) {
@@ -301,7 +309,8 @@ impl Mixer {
                         let Some(l) = sh.live.get(&k) else { continue };
                         if placement != l.placement {
                             let eff = effective(&sh.settings, &t_known, &l.app);
-                            t_ctl.set_placement(k, placement, builder(eff, rate, None));
+                            let bypass = sh.settings.app_mix(&l.app.id).bypass;
+                            t_ctl.set_placement(k, placement, builder(eff, rate, None, bypass));
                         }
                         if let Some(l) = sh.live.get_mut(&k) {
                             l.screen = screen;
@@ -349,9 +358,13 @@ impl Mixer {
                 effective(&old, &self.known, app),
                 effective(settings, &self.known, app),
             );
-            if sound_differs(&e_old, &e_new) {
+            let (b_old, b_new) = (
+                old.app_mix(&app.id).bypass,
+                settings.app_mix(&app.id).bypass,
+            );
+            if sound_differs(&e_old, &e_new) || b_old != b_new {
                 self.ctl
-                    .set_engine(*key, builder(e_new, self.rate, live.placement));
+                    .set_engine(*key, builder(e_new, self.rate, live.placement, b_new));
             }
         }
     }
@@ -594,6 +607,13 @@ mod tests {
                 ..AppMix::default()
             },
         );
+        m.apply(&s);
+        wait_screen(&m, Some("DP-2"));
+        // The app's screen-placement bypass: full surround.
+        s.app_mix.get_mut("game").expect("mix").bypass.placement = true;
+        m.apply(&s);
+        wait_screen(&m, None);
+        s.app_mix.get_mut("game").expect("mix").bypass.placement = false;
         m.apply(&s);
         wait_screen(&m, Some("DP-2"));
         // Placement off: nothing is placed.
