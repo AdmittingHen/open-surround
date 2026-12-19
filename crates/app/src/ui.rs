@@ -451,6 +451,31 @@ fn slider_row<'a>(
     explained(row, spec.label, spec.help)
 }
 
+/// A slider row with a ↺ button that puts it back to `default`.
+fn slider_row_reset<'a>(
+    spec: Spec,
+    value: f32,
+    default: f32,
+    on_change: impl Fn(f32) -> Message + 'a,
+) -> Element<'a, Message> {
+    let changed = (value - default).abs() > spec.step * 0.5;
+    let reset = on_change(default);
+    let button = tooltip(
+        button(text("↺").size(14))
+            .style(button::text)
+            .padding([0, 6])
+            .on_press_maybe(changed.then_some(reset)),
+        container(text(format!("Back to the default ({})", spec.format(default))).size(13))
+            .padding(6)
+            .style(container::rounded_box),
+        tooltip::Position::Left,
+    );
+    row![slider_row(spec, value, on_change), button]
+        .spacing(4)
+        .align_y(Alignment::Center)
+        .into()
+}
+
 fn db(level: f32) -> f32 {
     20.0 * level.max(1e-6).log10()
 }
@@ -567,10 +592,21 @@ fn surround(app: &App) -> Element<'_, Message> {
         if editing_profile && f == GlobalField::BassCrossover {
             continue;
         }
-        globals = globals.push(slider_row(f.spec(), f.get(&g), move |v| {
-            Message::Global(f, v)
-        }));
+        globals = globals.push(slider_row_reset(
+            f.spec(),
+            f.get(&g),
+            f.get(&renderers::GlobalParams::default()),
+            move |v| Message::Global(f, v),
+        ));
     }
+    globals = globals.push(
+        row![
+            button(text("Reset the global sliders"))
+                .style(button::secondary)
+                .on_press(Message::ResetGlobal),
+        ]
+        .spacing(10),
+    );
 
     let mut targets = vec![NamePick(MAIN_PROFILE.to_owned())];
     targets.extend(
@@ -613,11 +649,13 @@ fn surround(app: &App) -> Element<'_, Message> {
     .spacing(12)
     .align_y(Alignment::Center);
     let mut per_layout = column![header].spacing(10);
+    let defaults = LayoutParams::default_for(layout);
     for f in LayoutParams::fields_for(layout) {
         let f = *f;
-        per_layout = per_layout.push(slider_row(
+        per_layout = per_layout.push(slider_row_reset(
             fields::layout_spec(f),
             fields::layout_get(&params, f),
+            fields::layout_get(&defaults, f),
             move |v| Message::LayoutValue(f, v),
         ));
     }
@@ -626,6 +664,9 @@ fn surround(app: &App) -> Element<'_, Message> {
             button(text("Reset this layout"))
                 .style(button::secondary)
                 .on_press(Message::ResetLayout),
+            button(text("Reset all layouts"))
+                .style(button::secondary)
+                .on_press(Message::ResetAllLayouts),
             button(text("Export sliders…"))
                 .style(button::secondary)
                 .on_press(Message::PickFile(FilePurpose::ExportSurround)),
@@ -2130,15 +2171,23 @@ fn dynamic(app: &App) -> Element<'_, Message> {
         section(
             "Settings",
             column![
-                slider_row(intensity, preset.intensity, Message::DynIntensity),
+                slider_row_reset(
+                    intensity,
+                    preset.intensity,
+                    eq::DynamicPreset::default_for(app.dyn_tab).intensity,
+                    Message::DynIntensity
+                ),
                 bands,
                 row![
                     button(text("Add band"))
                         .style(button::secondary)
                         .on_press(Message::DynAdd),
-                    button(text("Reset to default"))
+                    button(text(format!("Reset {} to default", app.dyn_tab.label())))
                         .style(button::secondary)
                         .on_press(Message::DynReset),
+                    button(text("Reset all presets"))
+                        .style(button::secondary)
+                        .on_press(Message::DynResetAll),
                     button(text("Export…"))
                         .style(button::secondary)
                         .on_press(Message::PickFile(FilePurpose::ExportDynamic)),

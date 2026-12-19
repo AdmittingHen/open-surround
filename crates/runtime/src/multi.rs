@@ -22,7 +22,7 @@ use std::time::Duration;
 use dsp_core::DEVICE_CHANNELS;
 use dsp_core::limiter::Limiter;
 use layout_detect::{Channel, Layout};
-use renderers::{EarFilters, Engine, OutputMode, Placement};
+use renderers::{EarFilters, Engine, GlobalParams, OutputMode, Placement};
 
 use crate::backend::{Backend, BackendError};
 use crate::status::Status;
@@ -118,6 +118,7 @@ enum Command {
     Remove(AppKey),
     SetMix(AppKey, Mix),
     Engine(AppKey, Box<Engine>),
+    Global(AppKey, GlobalParams),
     Placement(AppKey, Option<(Placement, [EarFilters; 2])>),
     Enabled(bool),
     StopUntilFormatChanges(AppKey),
@@ -163,6 +164,33 @@ struct AppChannel {
     /// Blocks in a row with no audio at all; a paused app stops costing
     /// processing once its sound has died away.
     idle: usize,
+    /// Blocks queued before playing: starts at [`PRIME_BLOCKS`] and grows
+    /// each time the app runs dry (a jumpy capture gets a little more
+    /// cushion), shrinking again after a long calm stretch.
+    target: usize,
+    /// Blocks played since the app last ran dry.
+    calm: usize,
+    /// The last block of input actually played (to fade out from when the
+    /// app runs dry, instead of cutting to silence).
+    last_in: Vec<f32>,
+    /// Audio to crossfade from at the start of the next block: what would
+    /// have followed (when queued audio is skipped) or silence (after a
+    /// gap). Avoids clicks at every seam.
+    seam: Vec<f32>,
+    seam_len: usize,
+    /// The previous engine, faded out over a few blocks after a profile or
+    /// setting change, so the switch doesn't click.
+    old_engine: Option<Box<Engine>>,
+    fade: usize,
+    fade_out: Vec<f32>,
+    /// A new engine warming up on the app's audio (unheard) before the
+    /// crossfade, so it doesn't start from silence.
+    pending: Option<Box<Engine>>,
+    warm: usize,
+    warm_out: Vec<f32>,
+    /// Its input faded in at first: starting mid-sound would echo out of
+    /// its delay lines as a click.
+    warm_in: Vec<f32>,
 }
 
 /// Blocks per backlog check (~0.5 s at 128-frame blocks, 48 kHz).
@@ -170,6 +198,14 @@ const TRIM_WINDOW: usize = 192;
 
 /// Blocks queued before an app starts (or restarts after running dry).
 const PRIME_BLOCKS: usize = 2;
+/// Most an app's cushion grows to after running dry (~16 ms at 128).
+const MAX_PRIME_BLOCKS: usize = 6;
+/// Frames crossfaded at a seam (skipped audio, a gap, a stream's end).
+const SEAM: usize = 64;
+/// Blocks an engine switch crossfades over.
+const FADE_BLOCKS: usize = 4;
+/// Blocks a new engine runs unheard first (~20 ms at 128).
+const WARM_BLOCKS: usize = 8;
 
 enum Job {
     Add {
@@ -283,6 +319,20 @@ impl MultiHost {
                                 min_left: usize::MAX,
                                 window: 0,
                                 idle: 0,
+                                target: PRIME_BLOCKS,
+                                calm: 0,
+                                last_in: vec![0.0; wb * DEVICE_CHANNELS],
+                                seam: vec![0.0; SEAM * DEVICE_CHANNELS],
+                                // Fade in (it may start mid-sound, e.g.
+                                // an app already playing).
+                                seam_len: SEAM.min(wb),
+                                old_engine: None,
+                                fade: 0,
+                                fade_out: vec![0.0; wb * ch],
+                                pending: None,
+                                warm: 0,
+                                warm_out: vec![0.0; wb * ch],
+                                warm_in: vec![0.0; wb * DEVICE_CHANNELS],
                             });
                             send(Command::Add(app), &mut cmd_tx);
                         }
@@ -367,6 +417,12 @@ impl MultiController {
         let _ = self.jobs.send(Job::Engine(key, build));
     }
 
+    /// Change an app's surround settings without a new engine (real-time
+    /// safe; the output channel count must stay the same).
+    pub fn set_global(&self, key: AppKey, global: GlobalParams) {
+        let _ = self.direct.send(Command::Global(key, global));
+    }
+
     /// Place an app at a screen (`None` = full surround). `build` makes an
     /// engine matching the app's (used only to build the filters).
     pub fn set_placement(&self, key: AppKey, placement: Option<Placement>, build: EngineBuilder) {
@@ -427,6 +483,21 @@ fn pass_through(input: &[f32], out: &mut [f32], layout: &[Channel], mode: Output
     }
 }
 
+/// Drop `count` queued samples of an app (only delay), keeping the start of
+/// what was dropped to crossfade from, so the jump doesn't click.
+fn skip(a: &mut AppChannel, count: usize) {
+    if let Ok(chunk) = a.input.read_chunk(count) {
+        let (x, y) = chunk.as_slices();
+        let keep = (SEAM * DEVICE_CHANNELS).min(count);
+        let from_x = keep.min(x.len());
+        a.seam[..from_x].copy_from_slice(&x[..from_x]);
+        a.seam[from_x..keep].copy_from_slice(&y[..keep - from_x]);
+        a.seam[keep..].fill(0.0);
+        a.seam_len = keep / DEVICE_CHANNELS;
+        chunk.commit_all();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn audio_thread(
     mut backend: Box<dyn Backend>,
@@ -442,6 +513,9 @@ fn audio_thread(
     let mut apps: Vec<Box<AppChannel>> = Vec::with_capacity(MAX_APPS);
     let mut free_slots: Vec<usize> = (0..MAX_APPS).rev().collect();
     let mut mix = vec![0.0f32; b * oc];
+    // Every app's input summed (for the home screen's input meters).
+    let mut insum = vec![0.0f32; b * DEVICE_CHANNELS];
+    let mut master = status.master_volume();
     let mut limiter = Limiter::new(oc, cfg.sample_rate as f32, -1.0, 1.0, 80.0);
     let mut enabled = cfg.enabled;
     // Per-frame gain smoothing: ~20 ms to settle.
@@ -501,12 +575,38 @@ fn audio_thread(
                             let f = e.filter_builder().build_placed(p);
                             retire(Garbage::Filters(e.install_placement(Some((p, f)))), garbage);
                         }
+                        // Same output: warm it up, then crossfade to it.
+                        if e.output_channels() == a.engine.output_channels()
+                            && a.warm_out.len() >= b * e.output_channels()
+                        {
+                            if let Some(older) = a.pending.replace(e) {
+                                retire(Garbage::Engine(older), garbage);
+                            }
+                            a.warm = 0;
+                            continue;
+                        }
                         std::mem::swap(&mut a.engine, &mut e);
                     }
                     retire(Garbage::Engine(e), garbage);
                 }
+                Command::Global(key, g) => {
+                    if let Some(a) = apps.iter_mut().find(|a| a.key == key)
+                        && a.engine.channels_for(&g) == a.engine.output_channels()
+                    {
+                        a.engine.set_global(g);
+                        if let Some(p) = &mut a.pending {
+                            p.set_global(g);
+                        }
+                    }
+                }
                 Command::Placement(key, p) => {
                     if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
+                        // (A new engine still warming up takes over now, so
+                        // the placement lands on the one that stays.)
+                        if let Some(mut new) = a.pending.take() {
+                            std::mem::swap(&mut a.engine, &mut new);
+                            retire(Garbage::Engine(new), garbage);
+                        }
                         retire(Garbage::Filters(a.engine.install_placement(p)), garbage);
                     } else {
                         retire(Garbage::Filters(p.map(|(_, f)| f)), garbage);
@@ -525,37 +625,53 @@ fn audio_thread(
         }
 
         mix.fill(0.0);
-        let mut loudest = (0.0f32, None);
+        insum.fill(0.0);
+        let mut active = layout_detect::ChannelSet::default();
+        let mut loudest: (f32, Option<usize>) = (0.0, None);
         let idle_blocks = 3 * cfg.sample_rate as usize / b.max(1);
-        for a in &mut apps {
+        let calm_blocks = 30 * cfg.sample_rate as usize / b.max(1);
+        for (i, a) in apps.iter_mut().enumerate() {
             // Take one block of this app's audio (silence if it's behind).
             let need = b * DEVICE_CHANNELS;
-            // Bound the backlog: never more than ~8 blocks queued.
-            let excess =
-                a.input.slots().saturating_sub(8 * need) / DEVICE_CHANNELS * DEVICE_CHANNELS;
+            // Bound the backlog: never more than ~8 blocks above the cushion.
+            let excess = a.input.slots().saturating_sub((8 + a.target) * need) / DEVICE_CHANNELS
+                * DEVICE_CHANNELS;
             if excess > 0 {
-                if let Ok(chunk) = a.input.read_chunk(excess) {
-                    chunk.commit_all();
-                }
+                skip(a, excess);
                 status.add_adjustment();
             }
             let avail = a.input.slots() / DEVICE_CHANNELS * DEVICE_CHANNELS;
             // Whole blocks only, never a partly filled one, except the last
             // bit of a sound once nothing more has come for a while.
+            let mut concealed = false;
             let n = if avail >= need
-                && (a.primed || avail >= PRIME_BLOCKS * need || a.waited >= PRIME_BLOCKS)
+                && (a.primed || avail >= a.target * need || a.waited >= a.target)
             {
                 a.primed = true;
                 a.waited = 0;
                 need
-            } else if avail > 0 && a.waited >= PRIME_BLOCKS {
+            } else if avail > 0 && a.waited >= a.target {
                 a.primed = false;
                 a.waited = 0;
                 avail
             } else {
                 if a.primed {
+                    // Ran dry: fade out from what just played (backwards,
+                    // so it joins without a jump), give it more cushion.
                     a.primed = false;
                     status.add_xrun();
+                    a.target = (a.target + 1).min(MAX_PRIME_BLOCKS);
+                    a.calm = 0;
+                    for f in 0..b {
+                        let w = 1.0 - (f + 1) as f32 / b as f32;
+                        let src = (b - 1 - f) * DEVICE_CHANNELS;
+                        for c in 0..DEVICE_CHANNELS {
+                            a.block_in[f * DEVICE_CHANNELS + c] = a.last_in[src + c] * w;
+                        }
+                    }
+                    a.seam[..].fill(0.0);
+                    a.seam_len = SEAM.min(b);
+                    concealed = true;
                 }
                 if avail > 0 {
                     a.waited += 1;
@@ -570,25 +686,58 @@ fn audio_thread(
                 a.block_in[x.len()..x.len() + y.len()].copy_from_slice(y);
                 chunk.commit_all();
             }
-            // Standing backlog: if more than a block stayed queued for the
-            // whole window (e.g. what piled up while the app's engine was
-            // built), it only adds delay; drop it.
+            if n > 0 {
+                let frames = n / DEVICE_CHANNELS;
+                // Crossfade from what was cut off (or from silence).
+                let len = a.seam_len.min(frames);
+                for f in 0..len {
+                    let w = (f + 1) as f32 / (len + 1) as f32;
+                    for c in 0..DEVICE_CHANNELS {
+                        let k = f * DEVICE_CHANNELS + c;
+                        a.block_in[k] = a.block_in[k] * w + a.seam[k] * (1.0 - w);
+                    }
+                }
+                a.seam_len = 0;
+                if n < need {
+                    // The end of a sound: fade its last moment out.
+                    let len = SEAM.min(frames);
+                    for f in 0..len {
+                        let w = f as f32 / len as f32;
+                        for c in 0..DEVICE_CHANNELS {
+                            a.block_in[(frames - 1 - f) * DEVICE_CHANNELS + c] *= w;
+                        }
+                    }
+                    a.seam[..].fill(0.0);
+                    a.seam_len = SEAM.min(b);
+                }
+            }
+            if n > 0 || !concealed {
+                a.block_in[n..].fill(0.0);
+            }
+            if n > 0 {
+                a.last_in.copy_from_slice(&a.block_in);
+            }
+            // Standing backlog: if more than the cushion stayed queued for
+            // the whole window (e.g. what piled up while the app's engine
+            // was built), it only adds delay; drop it.
             if a.primed {
+                a.calm += 1;
+                if a.calm > calm_blocks && a.target > PRIME_BLOCKS {
+                    a.target -= 1;
+                    a.calm = 0;
+                }
                 a.min_left = a.min_left.min(a.input.slots());
                 a.window += 1;
                 if a.window >= TRIM_WINDOW {
-                    // Only a real pile-up (over 3 blocks at the lowest
-                    // point), cut to 2: small jitter is left alone, as
-                    // every trim skips a little audio.
-                    let extra = if a.min_left > 3 * need {
-                        (a.min_left - 2 * need) / DEVICE_CHANNELS * DEVICE_CHANNELS
+                    // Only a real pile-up (over a block above the cushion
+                    // at the lowest point): small jitter is left alone.
+                    let extra = if a.min_left > (a.target + 1) * need {
+                        (a.min_left - a.target * need) / DEVICE_CHANNELS * DEVICE_CHANNELS
                     } else {
                         0
                     };
-                    if extra > 0
-                        && let Ok(chunk) = a.input.read_chunk(extra)
-                    {
-                        chunk.commit_all();
+                    if extra > 0 {
+                        skip(a, extra);
                         status.add_adjustment();
                     }
                     a.min_left = usize::MAX;
@@ -598,7 +747,7 @@ fn audio_thread(
                 a.min_left = usize::MAX;
                 a.window = 0;
             }
-            if n == 0 && avail == 0 {
+            if n == 0 && avail == 0 && !concealed {
                 a.idle = a.idle.saturating_add(1);
             } else {
                 a.idle = 0;
@@ -608,9 +757,18 @@ fn audio_thread(
             if a.idle > idle_blocks {
                 let old = f32::from_bits(app_status.peak[a.slot].load(Ordering::Relaxed));
                 app_status.peak[a.slot].store((old * 0.85).to_bits(), Ordering::Relaxed);
+                if let Some(e) = a.old_engine.take() {
+                    retire(Garbage::Engine(e), garbage);
+                }
+                if let Some(mut new) = a.pending.take() {
+                    std::mem::swap(&mut a.engine, &mut new);
+                    retire(Garbage::Engine(new), garbage);
+                }
                 continue;
             }
-            a.block_in[n..].fill(0.0);
+            for (s, v) in insum.iter_mut().zip(&a.block_in) {
+                *s += *v;
+            }
 
             let out = &mut a.block_out[..b * oc];
             let det = if !enabled || a.mix.passthrough || a.engine.output_channels() != oc {
@@ -618,15 +776,71 @@ fn audio_thread(
                 // replaced): still detect what the app plays.
                 pass_through(&a.block_in, out, &cfg.output_layout, cfg.output_mode);
                 app_status.stopped[a.slot].store(false, Ordering::Relaxed);
+                if let Some(e) = a.old_engine.take() {
+                    retire(Garbage::Engine(e), garbage);
+                }
+                // Not heard now: a waiting new engine takes over at once.
+                if let Some(mut new) = a.pending.take() {
+                    std::mem::swap(&mut a.engine, &mut new);
+                    retire(Garbage::Engine(new), garbage);
+                }
                 a.detector.process_block(&a.block_in)
             } else {
+                // A warmed-up new engine takes over from here.
+                if a.warm >= WARM_BLOCKS
+                    && let Some(mut new) = a.pending.take()
+                {
+                    std::mem::swap(&mut a.engine, &mut new);
+                    if let Some(older) = a.old_engine.replace(new) {
+                        retire(Garbage::Engine(older), garbage);
+                    }
+                    a.fade = FADE_BLOCKS;
+                }
                 let det = a.engine.process(&a.block_in, out);
+                if let Some(p) = &mut a.pending {
+                    if a.warm == 0 {
+                        for (f, (o, i)) in a
+                            .warm_in
+                            .chunks_mut(DEVICE_CHANNELS)
+                            .zip(a.block_in.chunks(DEVICE_CHANNELS))
+                            .enumerate()
+                        {
+                            let w = (f + 1) as f32 / b as f32;
+                            o.iter_mut().zip(i).for_each(|(o, i)| *o = i * w);
+                        }
+                        p.process(&a.warm_in, &mut a.warm_out[..b * oc]);
+                    } else {
+                        p.process(&a.block_in, &mut a.warm_out[..b * oc]);
+                    }
+                    a.warm += 1;
+                }
+                // Settings changed: crossfade from the old engine.
+                if let Some(old) = &mut a.old_engine {
+                    let fo = &mut a.fade_out[..b * oc];
+                    old.process(&a.block_in, fo);
+                    let total = (FADE_BLOCKS * b) as f32;
+                    let done = (FADE_BLOCKS - a.fade) * b;
+                    for f in 0..b {
+                        let w = (done + f + 1) as f32 / total;
+                        for c in 0..oc {
+                            let k = f * oc + c;
+                            out[k] = out[k] * w + fo[k] * (1.0 - w);
+                        }
+                    }
+                    a.fade = a.fade.saturating_sub(1);
+                    if a.fade == 0
+                        && let Some(e) = a.old_engine.take()
+                    {
+                        retire(Garbage::Engine(e), garbage);
+                    }
+                }
                 app_status.stopped[a.slot].store(a.engine.is_stopped(), Ordering::Relaxed);
                 det
             };
             if !det.active.is_empty() {
                 a.last_active = det.active;
             }
+            active = layout_detect::ChannelSet(active.0 | det.active.0);
             let code = det.layout.map_or(NO_LAYOUT, |l| {
                 Layout::ALL.iter().position(|x| *x == l).unwrap_or(0) as u8
             });
@@ -647,25 +861,37 @@ fn audio_thread(
             let old = f32::from_bits(app_status.peak[a.slot].load(Ordering::Relaxed));
             app_status.peak[a.slot].store((peak.max(old * 0.85)).to_bits(), Ordering::Relaxed);
             if peak > loudest.0 {
-                loudest = (peak, Some(a.slot));
+                loudest = (peak, Some(i));
             }
         }
-        // Home screen: the loudest app's detection stands for "the layout".
-        if let Some(slot) = loudest.1 {
-            let code = app_status.layout[slot].load(Ordering::Relaxed);
+        // Home screen: the loudest app's detection stands for "the layout";
+        // the channel lights show every app's channels.
+        if let Some(a) = loudest.1.and_then(|i| apps.get(i)) {
+            let code = app_status.layout[a.slot].load(Ordering::Relaxed);
             let layout = Layout::ALL.get(usize::from(code)).copied();
             status.set_detection(
                 layout,
-                app_status.mono[slot].load(Ordering::Relaxed),
-                false,
-                layout_detect::ChannelSet::default(),
+                app_status.mono[a.slot].load(Ordering::Relaxed),
+                app_status.nonstandard[a.slot].load(Ordering::Relaxed),
+                active,
             );
-        } else if apps.is_empty() {
-            status.set_detection(None, false, false, layout_detect::ChannelSet::default());
+            status.set_stopped(a.engine.is_stopped());
+            status.set_dynamic(a.engine.dynamic_band_gains_db());
+        } else if apps.is_empty() || active.is_empty() {
+            status.set_detection(None, false, false, active);
         }
 
+        // The system volume of the Open Surround device (volume keys).
+        let master_target = status.master_volume();
+        for f in 0..b {
+            master = master_target + (master - master_target) * smooth;
+            for v in &mut mix[f * oc..(f + 1) * oc] {
+                *v *= master;
+            }
+        }
         limiter.process_interleaved(&mut mix);
         status.set_limiter_db(limiter.gain_reduction_db());
+        status.set_meters(&insum, &mix, oc);
         match backend.write(&mix) {
             Ok(()) => status.add_block(),
             Err(BackendError::Fatal(e)) => {

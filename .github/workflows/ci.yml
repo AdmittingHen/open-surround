@@ -119,6 +119,10 @@ jobs:
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p open-surround --test live_latency -- --nocapture
+      - name: Volume changes are smooth; the system volume works
+        env:
+          OPENSURROUND_LIVE_PULSE: "1"
+        run: cargo test -p open-surround --test live_volume -- --nocapture
       - name: Round trip through the cpal stream pair (Windows/macOS code path, via ALSA)
         env:
           OPENSURROUND_LIVE_CPAL: "1"
@@ -138,7 +142,7 @@ jobs:
           mkdir -p ~/.config/wireplumber/bluetooth.lua.d ~/.config/wireplumber/wireplumber.conf.d
           echo 'bluez_monitor.enabled = false' > ~/.config/wireplumber/bluetooth.lua.d/80-off.lua
           printf 'wireplumber.profiles = { main = { monitor.bluez = disabled, monitor.bluez-midi = disabled, support.logind = disabled } }\n' > ~/.config/wireplumber/wireplumber.conf.d/80-off.conf
-      - name: App captures end with their stream (no fallback to the microphone)
+      - name: App captures end with their stream; volume changes and the system volume
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: |
@@ -147,6 +151,7 @@ jobs:
           pipewire & sleep 1; wireplumber & pipewire-pulse & sleep 3
           pactl info
           cargo test -p platform-linux --test live_capture_end -- --nocapture
+          cargo test -p open-surround --test live_volume -- --nocapture
           SH
           dbus-run-session -- sh /tmp/run.sh
 

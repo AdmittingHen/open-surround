@@ -30,7 +30,7 @@ pub use pulse::PulseBackend;
 
 pub use pactl::{
     AppStream, OutputDevice, ServerInfo, VirtualSink, app_streams, list_outputs, playing_apps,
-    resolve_output, server_info,
+    resolve_output, server_info, sink_gain,
 };
 
 /// Sink name of the virtual device.

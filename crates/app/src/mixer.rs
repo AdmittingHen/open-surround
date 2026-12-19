@@ -338,6 +338,11 @@ impl Mixer {
         self.ctl.status().snapshot()
     }
 
+    /// The live status (e.g. to set the system volume it follows).
+    pub fn status_handle(&self) -> Arc<runtime::Status> {
+        self.ctl.status().clone()
+    }
+
     /// Apply changed settings: volumes and pass-through right away; apps
     /// whose sound settings changed get rebuilt engines.
     pub fn apply(&self, settings: &Settings) {
@@ -362,9 +367,13 @@ impl Mixer {
                 old.app_mix(&app.id).bypass,
                 settings.app_mix(&app.id).bypass,
             );
-            if sound_differs(&e_old, &e_new) || b_old != b_new {
+            if b_old != b_new || sound_differs_beyond_global(&e_old, &e_new) {
                 self.ctl
                     .set_engine(*key, builder(e_new, self.rate, live.placement, b_new));
+            } else if e_old.global != e_new.global {
+                // Sliders like the output volume or room size: applied
+                // live (smoothly), no new engine.
+                self.ctl.set_global(*key, e_new.global);
             }
         }
     }
@@ -462,6 +471,15 @@ impl Drop for Mixer {
     fn drop(&mut self) {
         self.halt();
     }
+}
+
+/// Whether a change needs a new engine (anything but the global surround
+/// sliders, which an engine takes live; the output channel count is the
+/// same, as other changes restart the audio).
+fn sound_differs_beyond_global(a: &Settings, b: &Settings) -> bool {
+    let mut a = a.clone();
+    a.global = b.global;
+    sound_differs(&a, b)
 }
 
 /// Whether two effective settings sound different (needs a new engine).

@@ -223,6 +223,9 @@ pub enum Message {
     FollowDetected(bool),
     LayoutValue(LayoutField, f32),
     ResetLayout,
+    ResetAllLayouts,
+    /// The Surround screen's global sliders back to their defaults.
+    ResetGlobal,
     /// Surround screen: edit the main settings (`None`) or a profile.
     EditTarget(Option<String>),
     // Mixer (keyed by app id)
@@ -289,6 +292,7 @@ pub enum Message {
     DynDirection(usize, DynamicDirection),
     DynEnabled(usize, bool),
     DynAdd,
+    DynResetAll,
     DynRemove(usize),
     DynReset,
     ManualPreset(Option<PresetKind>),
@@ -1133,6 +1137,31 @@ impl App {
                 self.edit_layouts().insert(l.name().into(), p.clamped());
                 self.changed();
             }
+            Message::ResetAllLayouts => {
+                let layouts = self.edit_layouts();
+                for l in Layout::ALL {
+                    layouts.insert(l.name().into(), LayoutParams::default_for(l));
+                }
+                self.changed();
+            }
+            Message::ResetGlobal => {
+                // The sliders the screen shows; the output mode, speakers
+                // and (in a profile) bass management stay as they are.
+                let defaults = renderers::GlobalParams::default();
+                let editing = self.editing_profile().is_some();
+                let mode = self.settings.global.output_mode;
+                let g = match self.editing_profile_mut() {
+                    Some(p) => &mut p.global,
+                    None => &mut self.settings.global,
+                };
+                for f in GlobalField::for_mode(mode) {
+                    if editing && *f == GlobalField::BassCrossover {
+                        continue;
+                    }
+                    f.set(g, f.get(&defaults));
+                }
+                self.changed();
+            }
             Message::ResetLayout => {
                 let l = self.surround_layout();
                 self.edit_layouts()
@@ -1281,6 +1310,12 @@ impl App {
                     p.bands.remove(i);
                     self.changed();
                 }
+            }
+            Message::DynResetAll => {
+                for p in &mut self.settings.dynamic_presets {
+                    *p = DynamicPreset::default_for(p.kind);
+                }
+                self.changed();
             }
             Message::DynReset => {
                 let k = self.dyn_tab;

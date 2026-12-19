@@ -43,6 +43,34 @@ fn pactl_json(args: &[&str]) -> Result<Value, PactlError> {
     serde_json::from_str(&text).map_err(|e| PactlError(format!("unexpected pactl output: {e}")))
 }
 
+/// A sink's system volume as a linear gain (0 when muted), e.g. what the
+/// volume keys set on the Open Surround device.
+pub fn sink_gain(index: u32) -> Result<Option<f32>, PactlError> {
+    Ok(parse_sink_gain(&pactl_json(&["list", "sinks"])?, index))
+}
+
+/// The sound server's volume scale is cubic: 50 % is 1/8 the amplitude.
+pub fn parse_sink_gain(v: &Value, index: u32) -> Option<f32> {
+    let sink = v
+        .as_array()?
+        .iter()
+        .find(|s| s.get("index").and_then(Value::as_u64) == Some(u64::from(index)))?;
+    if sink.get("mute").and_then(Value::as_bool) == Some(true) {
+        return Some(0.0);
+    }
+    let vols: Vec<f64> = sink
+        .get("volume")?
+        .as_object()?
+        .values()
+        .filter_map(|c| c.get("value").and_then(Value::as_f64))
+        .collect();
+    if vols.is_empty() {
+        return None;
+    }
+    let v = vols.iter().sum::<f64>() / vols.len() as f64 / 65536.0;
+    Some(v.powi(3) as f32)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerInfo {
     pub name: String,
@@ -376,5 +404,19 @@ mod tests {
         assert_eq!(parse_sample_spec("s16le 2ch 44100Hz"), (2, 44_100));
         assert_eq!(parse_sample_spec("float32le 12ch 96000Hz"), (12, 96_000));
         assert_eq!(parse_sample_spec(""), (2, 48_000));
+    }
+
+    #[test]
+    fn the_device_volume_is_read_as_a_gain() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"[{"index":3,"mute":false,"volume":{"front-left":{"value":65536},"front-right":{"value":65536}}},
+                {"index":7,"mute":false,"volume":{"front-left":{"value":32768},"front-right":{"value":32768}}},
+                {"index":9,"mute":true,"volume":{"front-left":{"value":65536}}}]"#,
+        )
+        .expect("json");
+        assert_eq!(parse_sink_gain(&v, 3), Some(1.0));
+        assert_eq!(parse_sink_gain(&v, 7), Some(0.125));
+        assert_eq!(parse_sink_gain(&v, 9), Some(0.0));
+        assert_eq!(parse_sink_gain(&v, 4), None);
     }
 }

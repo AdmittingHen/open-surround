@@ -26,6 +26,8 @@ use crate::xtc::Crosstalk;
 /// Limiter ceiling (dBFS) and look-ahead (ms), plan section 12.
 pub const CEILING_DB: f32 = -1.0;
 const LOOKAHEAD_MS: f32 = 1.0;
+/// Blocks a switch between surround and untouched mono crossfades over.
+const ROUTE_FADE_BLOCKS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EngineConfig {
@@ -172,6 +174,14 @@ pub struct Engine {
     ears: [Vec<f32>; 2],
     downmix: [Vec<f32>; 2],
     crossfeed_state: [f32; 2],
+    /// Output volume as applied now (glides to a new setting, so moving
+    /// the slider doesn't crackle).
+    out_gain: f32,
+    /// Last block went the untouched-mono way; blocks left of the
+    /// crossfade after that changed; scratch for the other route.
+    mono_route: bool,
+    route_fade: usize,
+    alt: Vec<f32>,
     stopped: Option<ChannelSet>,
     /// Side-monitor placement: stereo rendered at these positions.
     placement: Option<Placement>,
@@ -225,6 +235,10 @@ impl Engine {
             ears: [vec![0.0; block], vec![0.0; block]],
             downmix: [vec![0.0; block], vec![0.0; block]],
             crossfeed_state: [0.0; 2],
+            out_gain: db_to_gain(global.clamped().output_gain_db),
+            mono_route: false,
+            route_fade: 0,
+            alt: vec![0.0; block * 16],
             stopped: None,
             placement: None,
             bypass: crate::params::Bypass::default(),
@@ -489,6 +503,8 @@ impl Engine {
         self.silent_blocks = [usize::MAX / 2; SLOTS];
         self.crossfeed_state = [0.0; 2];
         self.stopped = None;
+        self.mono_route = false;
+        self.route_fade = 0;
     }
 
     fn ensure_histories(&mut self) {
@@ -536,12 +552,55 @@ impl Engine {
         // Mono isn't interpreted as surround: it passes through untouched,
         // unless it plays on a side screen, where it is placed there like
         // any other app (both channels carry it).
-        if det.mono && self.placement.is_none() {
-            self.passthrough(output);
+        let mono_route = det.mono && self.placement.is_none();
+        if mono_route != self.mono_route {
+            // Switching between surround and untouched mono: crossfade
+            // (reversing one already under way) instead of jumping.
+            self.mono_route = mono_route;
+            self.route_fade = ROUTE_FADE_BLOCKS - self.route_fade;
+        }
+        if self.route_fade == 0 {
+            if mono_route {
+                // Keep the surround path running underneath (unheard), so
+                // a switch back to it starts warm instead of from silence.
+                let mut alt = std::mem::take(&mut self.alt);
+                let n = output.len();
+                self.render(det.layout.unwrap_or(Layout::Stereo), &mut alt[..n]);
+                self.alt = alt;
+                self.passthrough(output);
+            } else {
+                self.render(det.layout.unwrap_or(Layout::Stereo), output);
+            }
             return det;
         }
+        self.render(det.layout.unwrap_or(Layout::Stereo), output);
+        let mut alt = std::mem::take(&mut self.alt);
+        let n = output.len();
+        self.passthrough(&mut alt[..n]);
+        // w: how far toward the new route (1 = all new).
+        let total = (ROUTE_FADE_BLOCKS * b) as f32;
+        let done = (ROUTE_FADE_BLOCKS - self.route_fade) * b;
+        for f in 0..b {
+            let w = (done + f + 1) as f32 / total;
+            let (surround, mono) = if mono_route {
+                (1.0 - w, w)
+            } else {
+                (w, 1.0 - w)
+            };
+            for c in 0..out_ch {
+                let k = f * out_ch + c;
+                output[k] = output[k] * surround + alt[k] * mono;
+            }
+        }
+        self.alt = alt;
+        self.route_fade -= 1;
+        det
+    }
 
-        let layout = det.layout.unwrap_or(Layout::Stereo);
+    /// The surround path (or placement / surround bypass), then the EQ
+    /// stages and the limiter.
+    fn render(&mut self, layout: Layout, output: &mut [f32]) {
+        let b = self.block;
         if self.bypass.surround && self.placement.is_none() {
             // Surround bypassed: the app's own channels, then EQ below.
             self.passthrough(output);
@@ -580,16 +639,22 @@ impl Engine {
                 if self.global.output_mode == OutputMode::StereoSpeakers {
                     self.xtc.process(l, r);
                 }
-                let gain = db_to_gain(self.global.output_gain_db);
+                let (to, k) = self.out_gain_target();
                 for f in 0..b {
-                    output[2 * f] = self.ears[0][f] * gain;
-                    output[2 * f + 1] = self.ears[1][f] * gain;
+                    self.out_gain = to + (self.out_gain - to) * k;
+                    output[2 * f] = self.ears[0][f] * self.out_gain;
+                    output[2 * f + 1] = self.ears[1][f] * self.out_gain;
                 }
             }
             OutputMode::SurroundSpeakers => {
                 self.speaker_out.process(&self.feeds, &self.lfe, output);
-                let gain = db_to_gain(self.global.output_gain_db);
-                output.iter_mut().for_each(|s| *s *= gain);
+                let (to, k) = self.out_gain_target();
+                let n = output.len() / b.max(1);
+                for frame in output.chunks_mut(n.max(1)) {
+                    self.out_gain = to + (self.out_gain - to) * k;
+                    let g = self.out_gain;
+                    frame.iter_mut().for_each(|s| *s *= g);
+                }
             }
         }
         if self.global.output_mode == OutputMode::Headphones {
@@ -602,7 +667,12 @@ impl Engine {
             self.dynamic.process(output);
         }
         self.limiter.process_interleaved(output);
-        det
+    }
+
+    /// Output volume setting and the per-frame glide toward it (~10 ms).
+    fn out_gain_target(&self) -> (f32, f32) {
+        let k = (-1.0 / (0.01 * self.cfg.sample_rate)).exp();
+        (db_to_gain(self.global.output_gain_db), k)
     }
 
     /// Mono content: pass through unprocessed (plan section 6).

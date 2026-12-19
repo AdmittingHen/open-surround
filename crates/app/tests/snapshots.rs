@@ -523,6 +523,11 @@ fn hovering_a_slider_explains_it() {
         position: p,
     })]);
     let snapshot = ui.snapshot(&Theme::Dark).expect("render snapshot");
+    for f in std::fs::read_dir(&dir).expect("read dir").flatten() {
+        if f.file_name().to_string_lossy().starts_with("slider-tooltip") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
     assert!(
         snapshot
             .matches_image(dir.join("slider-tooltip.png"))
@@ -719,4 +724,55 @@ fn channel_name() {
     let beta = option_env!("OPENSURROUND_CHANNEL").is_some_and(|c| c.eq_ignore_ascii_case("beta"));
     assert_eq!(open_surround::APP_NAME.ends_with(" Beta"), beta);
     assert_eq!(open_surround::APP_VERSION.ends_with(" beta"), beta);
+}
+
+#[test]
+fn surround_and_dynamic_resets() {
+    let mut app = rich_app();
+    app.screen = Screen::Surround;
+    let defaults = renderers::GlobalParams::default();
+    let _ = app.update(Message::Global(GlobalField::RoomMix, 0.9));
+    let _ = app.update(Message::Global(GlobalField::OutputGain, -9.0));
+    capture(&app, "surround-resets");
+    let mode = app.settings.global.output_mode;
+    let _ = app.update(Message::ResetGlobal);
+    assert_eq!(app.settings.global.room_mix, defaults.room_mix);
+    assert_eq!(app.settings.global.output_gain_db, defaults.output_gain_db);
+    assert_eq!(
+        app.settings.global.output_mode, mode,
+        "the output mode stays"
+    );
+
+    // Every layout back to its defaults.
+    let l = app.surround_layout();
+    let _ = app.update(Message::LayoutValue(
+        renderers::LayoutField::RearDelay,
+        33.0,
+    ));
+    assert_ne!(
+        app.settings.layout_params(l),
+        renderers::LayoutParams::default_for(l)
+    );
+    let _ = app.update(Message::ResetAllLayouts);
+    for l in Layout::ALL {
+        assert_eq!(
+            app.settings.layout_params(l),
+            renderers::LayoutParams::default_for(l)
+        );
+    }
+
+    // All three dynamic presets back to their defaults.
+    app.screen = Screen::Dynamic;
+    for k in eq::PresetKind::ALL {
+        let _ = app.update(Message::DynTab(k));
+        let _ = app.update(Message::DynIntensity(0.1));
+    }
+    capture(&app, "dynamic-resets");
+    let _ = app.update(Message::DynResetAll);
+    for k in eq::PresetKind::ALL {
+        assert_eq!(
+            app.settings.dynamic_preset(k),
+            eq::DynamicPreset::default_for(k)
+        );
+    }
 }

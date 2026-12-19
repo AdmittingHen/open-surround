@@ -80,6 +80,66 @@ impl Drop for StreamEvents {
 }
 
 /// `Event 'new' on sink-input #42` and the like.
+/// Follows a sink's system volume (and mute): calls `on_change` with the
+/// linear gain now and whenever it changes, until dropped.
+pub struct SinkVolume {
+    child: Option<Child>,
+}
+
+impl std::fmt::Debug for SinkVolume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SinkVolume").finish_non_exhaustive()
+    }
+}
+
+impl SinkVolume {
+    pub fn start(index: u32, on_change: impl Fn(f32) + Send + 'static) -> Self {
+        let read = move || crate::pactl::sink_gain(index).ok().flatten();
+        if let Some(g) = read() {
+            on_change(g);
+        }
+        let child = Command::new("pactl")
+            .arg("subscribe")
+            .env("LC_ALL", "C")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()
+            .and_then(|mut c| {
+                let out = c.stdout.take()?;
+                let wanted = format!("on sink #{index}");
+                std::thread::Builder::new()
+                    .name("opensurround-volume".into())
+                    .spawn(move || {
+                        let mut last = None;
+                        for line in BufReader::new(out).lines() {
+                            let Ok(line) = line else { break };
+                            if line.contains("'change'")
+                                && line.trim_end().ends_with(&wanted)
+                                && let Some(g) = read()
+                                && last != Some(g)
+                            {
+                                last = Some(g);
+                                on_change(g);
+                            }
+                        }
+                    })
+                    .ok()?;
+                Some(c)
+            });
+        Self { child }
+    }
+}
+
+impl Drop for SinkVolume {
+    fn drop(&mut self) {
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
 pub fn is_stream_event(line: &str) -> bool {
     line.contains("sink-input")
 }

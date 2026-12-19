@@ -40,6 +40,9 @@ pub struct Status {
     latency_us: AtomicU64,
     sample_rate: AtomicU32,
     limiter_db: AtomicU32,
+    /// System volume of the Open Surround device (linear gain), set by the
+    /// app; the hosts follow it smoothly.
+    master: AtomicU32,
     /// Set from the host thread only on error paths (never per block).
     error: Mutex<Option<String>>,
     backend: Mutex<String>,
@@ -66,6 +69,7 @@ impl Default for Status {
             latency_us: AtomicU64::new(0),
             sample_rate: AtomicU32::new(0),
             limiter_db: AtomicU32::new(0),
+            master: AtomicU32::new(1.0f32.to_bits()),
             error: Mutex::new(None),
             backend: Mutex::new(String::new()),
         }
@@ -96,6 +100,21 @@ pub struct StatusSnapshot {
 }
 
 impl Status {
+    /// Follow the system volume of the Open Surround device: `gain` is
+    /// linear (1.0 = unchanged, 0.0 = muted).
+    pub fn set_master_volume(&self, gain: f32) {
+        let g = if gain.is_finite() {
+            gain.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        store_f32(&self.master, g);
+    }
+
+    pub fn master_volume(&self) -> f32 {
+        load_f32(&self.master)
+    }
+
     pub(crate) fn set_running(&self, v: bool) {
         self.running.store(v, Ordering::Relaxed);
     }

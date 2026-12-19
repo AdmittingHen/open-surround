@@ -36,6 +36,9 @@ pub struct Running {
     pub audio: Audio,
     #[cfg(pulse_backend)]
     pub sink: platform_linux::VirtualSink,
+    /// Follows the device's system volume (volume keys) into the output.
+    #[cfg(pulse_backend)]
+    pub volume: platform_linux::events::SinkVolume,
     /// Capture device name (Windows / macOS).
     #[cfg(cpal_backend)]
     pub capture: String,
@@ -850,9 +853,16 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             listed_at: std::time::Instant::now(),
         });
         let mixer = crate::mixer::Mixer::start(ctl, source, settings, rate, block);
+        // The device's own volume isn't applied by the sound server to what
+        // we capture, so the volume keys would do nothing: apply it here.
+        let status = mixer.status_handle();
+        let volume = platform_linux::events::SinkVolume::start(sink.index, move |g| {
+            status.set_master_volume(g);
+        });
         Ok(Running {
             audio: Audio::Mixer(mixer),
             sink,
+            volume,
             warning,
         })
     }

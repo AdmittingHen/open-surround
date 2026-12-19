@@ -439,3 +439,144 @@ fn pass_through_apps_report_their_layout() {
         "stopped until its format changes"
     );
 }
+
+#[test]
+fn the_system_volume_scales_the_output() {
+    let full = run(1500, |c| {
+        c.add_app(1, app_input(240_000, 0.05), builder(), Mix::default())
+    });
+    let eighth = run(1500, |c| {
+        c.status().set_master_volume(0.125);
+        c.add_app(1, app_input(240_000, 0.05), builder(), Mix::default());
+    });
+    let db = 10.0 * (energy(&eighth) / energy(&full)).log10();
+    assert!((db + 18.06).abs() < 1.0, "{db:.1} dB");
+    let muted = run(1500, |c| {
+        c.status().set_master_volume(0.0);
+        c.add_app(1, app_input(240_000, 0.05), builder(), Mix::default());
+    });
+    // Only the first moments (the glide down from full) get through.
+    assert!(energy(&muted[muted.len() / 4..]) < 1e-9);
+}
+
+#[test]
+fn the_home_screen_meters_show_what_apps_play() {
+    // The busiest moment the home screen saw during the run.
+    let best = Arc::new(Mutex::new(crate::StatusSnapshot::default()));
+    let b2 = best.clone();
+    run(1500, move |c| {
+        let status = c.status().clone();
+        c.add_app(1, app_input(240_000, 0.4), builder(), Mix::default());
+        std::thread::spawn(move || {
+            for _ in 0..400 {
+                let snap = status.snapshot();
+                let mut b = b2.lock().expect("b");
+                if snap.in_peak[0] > b.in_peak[0] {
+                    *b = snap;
+                }
+                drop(b);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+    });
+    let snap = best.lock().expect("b").clone();
+    assert!(
+        snap.in_peak[0] > 0.01 && snap.in_peak[1] > 0.01,
+        "{:?}",
+        snap.in_peak
+    );
+    assert!(snap.in_peak[2] == 0.0);
+    assert!(
+        snap.out_peak.iter().all(|p| *p > 0.01),
+        "{:?}",
+        snap.out_peak
+    );
+    assert!(snap.active.contains(Channel::FrontLeft) && snap.active.contains(Channel::FrontRight));
+    assert_eq!(snap.layout, Some(Layout::Stereo));
+}
+
+/// A steady stereo 220 Hz tone, fed as it is played (a few blocks ahead),
+/// until `stop` is set.
+fn tone_feeder(stop: Arc<AtomicBool>) -> rtrb::Consumer<f32> {
+    let (mut p, c) = rtrb::RingBuffer::<f32>::new(48_000 * DEVICE_CHANNELS);
+    std::thread::spawn(move || {
+        let mut f = 0usize;
+        while !stop.load(Ordering::Relaxed) {
+            if p.slots() < p.buffer().capacity() - 3 * 128 * DEVICE_CHANNELS {
+                std::thread::sleep(Duration::from_micros(50));
+                continue;
+            }
+            for _ in 0..128 {
+                let t = std::f32::consts::TAU * 220.0 * f as f32 / 48_000.0;
+                for ch in 0..DEVICE_CHANNELS {
+                    let v = match ch {
+                        0 => 0.2 * t.sin(),
+                        1 => 0.2 * t.cos(),
+                        _ => 0.0,
+                    };
+                    let _ = p.push(v);
+                }
+                f += 1;
+            }
+        }
+    });
+    c
+}
+
+fn max_bend(out: &[f32]) -> f32 {
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    l.windows(3)
+        .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn settings_changes_do_not_click() {
+    // An app plays a steady tone; its engine is replaced and its surround
+    // sliders (output volume) change while it plays.
+    let stop = Arc::new(AtomicBool::new(false));
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let ctl = MultiHost::spawn(
+        Box::new(Recorder {
+            out: out.clone(),
+            left: 3000,
+        }),
+        cfg(),
+    );
+    ctl.add_app(1, tone_feeder(stop.clone()), builder(), Mix::default());
+    std::thread::sleep(Duration::from_millis(150));
+    for k in 0..6 {
+        ctl.set_engine(1, builder());
+        std::thread::sleep(Duration::from_millis(20));
+        ctl.set_global(
+            1,
+            GlobalParams {
+                room_mix: 0.0,
+                output_gain_db: [-6.0, 0.0][k % 2],
+                ..GlobalParams::default()
+            },
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..2000 {
+        if !ctl.status().snapshot().running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let xruns = ctl.status().snapshot().xruns;
+    stop.store(true, Ordering::Relaxed);
+    drop(ctl);
+    let out = out.lock().expect("out").clone();
+    let l: Vec<f32> = out.iter().step_by(2).copied().collect();
+    let playing = l.iter().filter(|v| v.abs() > 0.01).count();
+    assert!(
+        playing > l.len() / 2,
+        "the tone mostly played ({playing} of {})",
+        l.len()
+    );
+    // A 220 Hz tone at this level bends ~0.0004 per sample; a jump between
+    // engines or volumes would bend by a good part of the signal.
+    let bend = max_bend(&out);
+    assert!(bend < 0.01, "clicked: {bend} ({xruns} underruns)");
+}

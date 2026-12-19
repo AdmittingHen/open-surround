@@ -236,8 +236,8 @@ fn dual_mono_passes_through_unprocessed() {
     let mut e = engine(GlobalParams::default());
     let (out, det) = run(&mut e, &input);
     assert!(det.mono);
-    // Last second is pure passthrough: output == input exactly.
-    let start = frames - 48_000;
+    // The last half second is pure passthrough: output == input exactly.
+    let start = frames - 24_000;
     let start = start - start % e.block_frames();
     for f in start..frames {
         assert_eq!(out[2 * f], sig[f]);
@@ -593,4 +593,67 @@ fn bypass_switches_skip_their_stage() {
         );
         assert!((out[2 * (f + lag) + 1] - input[f * 12 + 1]).abs() < 1e-5);
     }
+}
+
+/// Largest bend in a channel's curve (a click shows up as a spike).
+fn max_bend(x: &[f32]) -> f32 {
+    x.windows(3)
+        .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+        .fold(0.0, f32::max)
+}
+
+/// A 220 Hz tone; `stereo` puts the right channel a quarter turn later
+/// (gliding there over 10 ms from `was_stereo`, so the tone never jumps).
+fn tone(frames: usize, start: usize, was_stereo: bool, stereo: bool) -> Vec<f32> {
+    let mut input = vec![0.0; frames * DEVICE_CHANNELS];
+    let phase = |x: bool| if x { std::f32::consts::FRAC_PI_2 } else { 0.0 };
+    for f in 0..frames {
+        let t = std::f32::consts::TAU * 220.0 * (start + f) as f32 / SR;
+        let k = (f as f32 / 480.0).min(1.0);
+        let p = phase(was_stereo) + (phase(stereo) - phase(was_stereo)) * k;
+        input[f * DEVICE_CHANNELS] = 0.3 * t.sin();
+        input[f * DEVICE_CHANNELS + 1] = 0.3 * (t + p).sin();
+    }
+    input
+}
+
+#[test]
+fn switching_between_mono_and_surround_does_not_click() {
+    let mut e = engine(dry());
+    let n = 3 * 48_000;
+    let mut bends = Vec::new();
+    // Mono → stereo → mono, each long enough to be detected.
+    let mut was = false;
+    for (i, stereo) in [false, true, false].into_iter().enumerate() {
+        let (out, det) = run(&mut e, &tone(n, i * n, was, stereo));
+        was = stereo;
+        assert_eq!(det.mono, !stereo);
+        bends.push(max_bend(&channel(&out, 2, 0)));
+    }
+    // A 220 Hz tone at 0.3 bends by ~0.0006 per sample; a jump between the
+    // two paths would bend by about the signal itself.
+    for b in &bends {
+        assert!(*b < 0.01, "a switch clicked: bends {bends:?}");
+    }
+}
+
+#[test]
+fn output_volume_changes_glide() {
+    let mut e = engine(dry());
+    let n = 48_000;
+    let (a, _) = run(&mut e, &tone(n, 0, true, true));
+    e.set_global(GlobalParams {
+        output_gain_db: -12.0,
+        ..dry()
+    });
+    let (b, _) = run(&mut e, &tone(n, n, true, true));
+    let steady = max_bend(&channel(&a[a.len() / 2..], 2, 0));
+    let change = max_bend(&channel(&b[..b.len() / 4], 2, 0));
+    assert!(
+        change < steady * 1.5 + 1e-4,
+        "steady {steady}, change {change}"
+    );
+    let level = |x: &[f32]| energy(&channel(&x[x.len() / 2..], 2, 0)).sqrt();
+    let db = 20.0 * (level(&b) / level(&a)).log10();
+    assert!((db + 12.0).abs() < 0.5, "{db}");
 }
