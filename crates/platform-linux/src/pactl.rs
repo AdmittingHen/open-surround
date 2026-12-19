@@ -303,6 +303,16 @@ pub struct AppStream {
     pub pid: Option<u32>,
 }
 
+/// A playback stream's channel map ("mono", "front-left,front-right"…).
+pub fn stream_channel_map(index: u32) -> Option<String> {
+    let v = pactl_json(&["list", "sink-inputs"]).ok()?;
+    v.as_array()?
+        .iter()
+        .find(|s| s["index"].as_u64() == Some(u64::from(index)))?["channel_map"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 /// Apps playing to the Open Surround sink, one entry per stream.
 pub fn app_streams(sink_index: u32) -> Result<Vec<AppStream>, PactlError> {
     let v = pactl_json(&["list", "sink-inputs"])?;

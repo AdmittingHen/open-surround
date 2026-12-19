@@ -22,6 +22,43 @@ const PW_BODY: &str = "# Written by Open Surround (org.bennas.opensurround).\n\
 stream.properties = {\n    channelmix.upmix = false\n}\n";
 const PA_BEGIN: &str = "; >>> Open Surround (org.bennas.opensurround): prevent upmix";
 const PA_END: &str = "; <<< Open Surround";
+/// Stereo stays on the front pair and mono on the center, instead of being
+/// spread over every channel. (Turning remixing off altogether, as older
+/// versions did, leaves mono apps silent.)
+const PA_SETTING: &str = "remixing-use-all-sink-channels = no";
+
+/// `text` without our marked block.
+fn without_block(text: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in text.lines() {
+        if line.starts_with(PA_BEGIN) {
+            skipping = true;
+            continue;
+        }
+        if skipping && line.starts_with(PA_END) {
+            skipping = false;
+            continue;
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Whether an older version's PulseAudio setting (which silences mono
+/// apps) is installed and should be rewritten.
+pub fn needs_update() -> bool {
+    config_home().is_some_and(|b| needs_update_in(&b))
+}
+
+pub fn needs_update_in(base: &Path) -> bool {
+    std::fs::read_to_string(base.join("pulse/daemon.conf")).is_ok_and(|t| {
+        t.contains(PA_BEGIN) && !t.contains(&format!("{PA_BEGIN}\n{PA_SETTING}\n{PA_END}"))
+    })
+}
 
 fn config_home() -> Option<PathBuf> {
     // Inside Flatpak, XDG_CONFIG_HOME points at the app's private folder;
@@ -77,38 +114,26 @@ pub fn set_prevented_in(base: &Path, prevent: bool) -> std::io::Result<bool> {
     let pa = base.join("pulse/daemon.conf");
     let current = std::fs::read_to_string(&pa).ok();
     let has_block = current.as_deref().is_some_and(|t| t.contains(PA_BEGIN));
-    if prevent && !has_block {
+    if prevent {
         // A user daemon.conf replaces the system one, so start from the
         // system file to keep distribution settings.
-        let mut text = current
-            .or_else(|| std::fs::read_to_string("/etc/pulse/daemon.conf").ok())
-            .unwrap_or_default();
+        let base_text = match &current {
+            Some(t) => without_block(t),
+            None => std::fs::read_to_string("/etc/pulse/daemon.conf").unwrap_or_default(),
+        };
+        let mut text = base_text;
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
-        text.push_str(&format!("{PA_BEGIN}\nenable-remixing = no\n{PA_END}\n"));
-        std::fs::create_dir_all(pa.parent().expect("has parent"))?;
-        std::fs::write(&pa, text)?;
-        changed = true;
-    } else if !prevent && has_block {
-        let text = current.unwrap_or_default();
-        let mut out = String::new();
-        let mut skipping = false;
-        for line in text.lines() {
-            if line.starts_with(PA_BEGIN) {
-                skipping = true;
-                continue;
-            }
-            if skipping && line.starts_with(PA_END) {
-                skipping = false;
-                continue;
-            }
-            if !skipping {
-                out.push_str(line);
-                out.push('\n');
-            }
+        text.push_str(&format!("{PA_BEGIN}\n{PA_SETTING}\n{PA_END}\n"));
+        // (Also replaces the block older versions wrote.)
+        if current.as_deref() != Some(text.as_str()) {
+            std::fs::create_dir_all(pa.parent().expect("has parent"))?;
+            std::fs::write(&pa, text)?;
+            changed = true;
         }
-        std::fs::write(&pa, out)?;
+    } else if has_block {
+        std::fs::write(&pa, without_block(&current.unwrap_or_default()))?;
         changed = true;
     }
     Ok(changed)
@@ -164,7 +189,9 @@ mod tests {
         assert!(is_prevented_in(&base));
         assert!(!set_prevented_in(&base, true).unwrap(), "idempotent");
         let pa = std::fs::read_to_string(base.join("pulse/daemon.conf")).unwrap();
-        assert!(pa.contains("default-sample-rate = 48000") && pa.contains("enable-remixing = no"));
+        assert!(pa.contains("default-sample-rate = 48000") && pa.contains(PA_SETTING));
+        assert!(!pa.contains("enable-remixing"), "mono must keep playing");
+        assert!(!needs_update_in(&base));
         assert!(set_prevented_in(&base, false).unwrap());
         assert!(!is_prevented_in(&base));
         let pa = std::fs::read_to_string(base.join("pulse/daemon.conf")).unwrap();
@@ -172,6 +199,31 @@ mod tests {
             pa, "default-sample-rate = 48000\n",
             "user file restored exactly"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn the_old_setting_that_silenced_mono_is_replaced() {
+        let base = std::env::temp_dir().join(format!("os-upmix-old-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("pulse")).unwrap();
+        for f in pw_files(&base) {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, PW_BODY).unwrap();
+        }
+        std::fs::write(
+            base.join("pulse/daemon.conf"),
+            format!("default-sample-rate = 48000\n{PA_BEGIN}\nenable-remixing = no\n{PA_END}\n"),
+        )
+        .unwrap();
+        assert!(is_prevented_in(&base));
+        assert!(needs_update_in(&base));
+        assert!(set_prevented_in(&base, true).unwrap());
+        let pa = std::fs::read_to_string(base.join("pulse/daemon.conf")).unwrap();
+        assert_eq!(
+            pa,
+            format!("default-sample-rate = 48000\n{PA_BEGIN}\n{PA_SETTING}\n{PA_END}\n")
+        );
+        assert!(!needs_update_in(&base));
         let _ = std::fs::remove_dir_all(&base);
     }
 }

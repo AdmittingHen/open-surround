@@ -1069,6 +1069,19 @@ pub mod upmix {
         }
     }
 
+    /// An older version's PulseAudio setting (it silenced mono apps) is
+    /// installed and needs rewriting.
+    pub fn needs_update() -> bool {
+        #[cfg(pulse_backend)]
+        {
+            platform_linux::upmix::needs_update()
+        }
+        #[cfg(not(pulse_backend))]
+        {
+            false
+        }
+    }
+
     /// Write the setting; returns true if a sound-server restart is needed to apply it.
     /// Never restarts anything itself — the user is asked first.
     pub fn apply(prevent: bool) -> Result<bool, String> {

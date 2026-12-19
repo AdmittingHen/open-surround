@@ -123,6 +123,10 @@ jobs:
         env:
           OPENSURROUND_LIVE_PULSE: "1"
         run: cargo test -p open-surround --test live_volume -- --nocapture
+      - name: Problems show up for the app that has them (mono player)
+        env:
+          OPENSURROUND_LIVE_PULSE: "1"
+        run: cargo test -p open-surround --test live_app_notices -- --nocapture
       - name: Round trip through the cpal stream pair (Windows/macOS code path, via ALSA)
         env:
           OPENSURROUND_LIVE_CPAL: "1"
@@ -152,6 +156,7 @@ jobs:
           pactl info
           cargo test -p platform-linux --test live_capture_end -- --nocapture
           cargo test -p open-surround --test live_volume -- --nocapture
+          cargo test -p open-surround --test live_app_notices -- --nocapture
           SH
           dbus-run-session -- sh /tmp/run.sh
 

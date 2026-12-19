@@ -511,7 +511,9 @@ impl App {
             app.autostart_enabled = app.settings.start_at_login;
         }
         let mut tasks = Vec::new();
-        if platform::upmix::supported() && app.settings.prevent_system_upmix && !app.upmix_prevented
+        if platform::upmix::supported()
+            && app.settings.prevent_system_upmix
+            && (!app.upmix_prevented || platform::upmix::needs_update())
         {
             tasks.push(Task::perform(
                 async { platform::upmix::apply(true) },
@@ -558,6 +560,28 @@ impl App {
         if let Some(r) = self.running.take() {
             r.shutdown();
         }
+        self.per_app = false;
+    }
+
+    /// Start audio now (for tests; the app does this on boot).
+    #[doc(hidden)]
+    pub fn start_audio_now(&mut self) {
+        self.start_audio();
+    }
+
+    /// Stop audio (for tests).
+    #[doc(hidden)]
+    pub fn stop_audio_now(&mut self) {
+        self.stop_audio();
+    }
+
+    /// Read the mixer's rows now (the app does this on its tick while a
+    /// window is open).
+    #[doc(hidden)]
+    pub fn refresh_mixer_rows(&mut self) {
+        if let Some(m) = self.running.as_ref().and_then(Running::mixer) {
+            self.mixer_rows = m.rows();
+        }
     }
 
     fn start_audio(&mut self) {
@@ -574,6 +598,11 @@ impl App {
                     .mixer()
                     .is_none()
                     .then(|| platform::mixer_unavailable(&self.settings));
+                // Per-app mixing: problems are shown for each app.
+                self.per_app = r.mixer().is_some();
+                if let Some(m) = r.mixer() {
+                    self.mixer_rows = m.rows();
+                }
                 self.running = Some(r);
                 self.applied = self.settings.clone();
             }
