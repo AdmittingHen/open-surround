@@ -524,7 +524,10 @@ fn hovering_a_slider_explains_it() {
     })]);
     let snapshot = ui.snapshot(&Theme::Dark).expect("render snapshot");
     for f in std::fs::read_dir(&dir).expect("read dir").flatten() {
-        if f.file_name().to_string_lossy().starts_with("slider-tooltip") {
+        if f.file_name()
+            .to_string_lossy()
+            .starts_with("slider-tooltip")
+        {
             let _ = std::fs::remove_file(f.path());
         }
     }
