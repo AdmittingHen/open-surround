@@ -9,6 +9,7 @@ pub mod autostart;
 pub mod fields;
 pub mod mixer;
 pub mod platform;
+pub mod single;
 pub mod tray;
 mod ui;
 
@@ -497,6 +498,7 @@ impl App {
         app.store = store;
         app.refresh_devices();
         app.upmix_prevented = platform::upmix::is_prevented();
+        autostart::tidy();
         app.autostart_enabled = autostart::is_enabled();
         app.windows = platform::Windows::start();
         app.refresh_screens();
@@ -1636,6 +1638,10 @@ impl App {
             self.save_now();
         }
         let mut tasks = Vec::new();
+        // Another launch asked this copy to show its window.
+        if single::take_show_request() {
+            self.tray_queue.push(TrayEvent::Open);
+        }
         for e in self.tray_queue.drain() {
             match e {
                 TrayEvent::Open => tasks.push(self.open_window()),

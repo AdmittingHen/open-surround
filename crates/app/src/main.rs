@@ -10,6 +10,12 @@
 use open_surround::App;
 
 fn main() -> iced::Result {
+    // Already running: hand over (open its window, unless this is the
+    // start-at-login launch) and stop here.
+    let minimized = std::env::args().any(|a| a == "--minimized");
+    if !open_surround::single::claim(!minimized) {
+        return Ok(());
+    }
     iced::daemon(App::boot, App::update, App::view_window)
         .title(App::title)
         .theme(App::theme)
