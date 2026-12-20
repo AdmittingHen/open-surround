@@ -12,12 +12,15 @@
 //! thread through [`runtime::Backend`].
 
 pub mod cables;
+#[cfg(windows)]
+mod lowlat;
 #[cfg(target_os = "macos")]
 pub mod macos_procs;
 #[cfg(target_os = "macos")]
 mod macscreens;
 #[cfg(target_os = "macos")]
 pub mod mactap;
+pub mod period;
 #[cfg(windows)]
 pub mod procloop;
 pub mod scream;
@@ -252,6 +255,13 @@ pub struct CpalBackend {
     /// Playback only: how much output to keep queued (nothing else paces
     /// the mixer, so without this it would fill the whole ring: ~170 ms).
     pacer: Pacer,
+    /// Windows: the low-latency output, when the device allows it.
+    #[cfg(windows)]
+    lowlat: Option<lowlat::LowLatencyOut>,
+    /// Windows: silence playing to the cable at its shortest period, so
+    /// apps' audio reaches us in small steps.
+    #[cfg(windows)]
+    cable_fast: Option<lowlat::LowLatencyOut>,
 }
 
 /// What [`Pacer::wait_until_fits`] needs to know about the output.
@@ -402,6 +412,10 @@ impl CpalBackend {
             last_activity: 0,
             last_activity_at: Instant::now(),
             pacer: Pacer::new(Instant::now()),
+            #[cfg(windows)]
+            lowlat: None,
+            #[cfg(windows)]
+            cable_fast: None,
         };
         me.connect()?;
         Ok(me)
@@ -448,6 +462,11 @@ impl CpalBackend {
     fn connect(&mut self) -> Result<(), BackendError> {
         self.streams = None;
         self.scream = None;
+        #[cfg(windows)]
+        {
+            self.lowlat = None;
+            self.cable_fast = None;
+        }
         self.shared = Arc::new(Shared::default());
         let out_dev = self.resolve_output()?;
         self.output_name = out_dev.to_string();
@@ -519,6 +538,41 @@ impl CpalBackend {
             }
         }
 
+        // Windows, per-app mixing: play at the device's shortest period when
+        // it allows (much less delay); otherwise the regular output below.
+        #[cfg(windows)]
+        let (out_cons, out_prod) = {
+            let mut cons = Some(out_cons);
+            let mut prod = out_prod;
+            if self.playback_only {
+                match lowlat::start(
+                    &out_dev.to_string(),
+                    rate,
+                    self.cfg.out_channels,
+                    block,
+                    cons.take().expect("ring"),
+                    self.shared.clone(),
+                ) {
+                    Ok(l) => self.lowlat = Some(l),
+                    Err((why, back)) => {
+                        eprintln!("open-surround: regular output ({why})");
+                        cons = Some(back.unwrap_or_else(|| {
+                            // The ring was lost with a failed start: a new one.
+                            let (p, c) = rtrb::RingBuffer::<f32>::new(out_capacity);
+                            prod = p;
+                            c
+                        }));
+                    }
+                }
+                // The cable apps play to, at a short period too (whichever
+                // output we got).
+                self.cable_fast = lowlat::keep_fast(self.cfg.capture.device_name(), rate, block);
+            }
+            (cons, prod)
+        };
+        #[cfg(not(windows))]
+        let out_cons = Some(out_cons);
+
         let shared = self.shared.clone();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
@@ -533,9 +587,12 @@ impl CpalBackend {
                         input.play().map_err(|e| format!("start capture: {e}"))?;
                         streams.push(input);
                     }
-                    let output = build_output(&out_dev, &out_cfg, out_format, out_cons, &shared)?;
-                    output.play().map_err(|e| format!("start playback: {e}"))?;
-                    streams.push(output);
+                    if let Some(out_cons) = out_cons {
+                        let output =
+                            build_output(&out_dev, &out_cfg, out_format, out_cons, &shared)?;
+                        output.play().map_err(|e| format!("start playback: {e}"))?;
+                        streams.push(output);
+                    }
                     Ok(streams)
                 })();
                 match built {
@@ -717,6 +774,25 @@ where
 
 impl Backend for CpalBackend {
     fn name(&self) -> String {
+        #[cfg(windows)]
+        if self.lowlat.is_some() || self.cable_fast.is_some() {
+            // Shown on the Device screen, so the faster path is visible.
+            let ms = |p: u32| f64::from(p) * 1000.0 / f64::from(self.cfg.sample_rate.max(1));
+            let cable = self
+                .cable_fast
+                .as_ref()
+                .map(|c| format!(" · cable at {:.1} ms", ms(c.period)))
+                .unwrap_or_default();
+            let out = self.lowlat.as_ref().map_or_else(
+                || "10 ms period".into(),
+                |l| format!("low latency, {:.1} ms period", ms(l.period)),
+            );
+            return format!(
+                "{} → {} ({out}{cable})",
+                self.cfg.capture.device_name(),
+                self.output_name,
+            );
+        }
         format!("{} → {}", self.cfg.capture.device_name(), self.output_name)
     }
 

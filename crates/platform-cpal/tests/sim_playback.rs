@@ -37,6 +37,7 @@ struct SimBackend {
     out: rtrb::Producer<f32>,
     device: Arc<Device>,
     pacer: Option<Pacer>,
+    period: usize,
 }
 
 impl Backend for SimBackend {
@@ -62,7 +63,7 @@ impl Backend for SimBackend {
                     queued: || RING_FRAMES - out.slots() / OC,
                     underruns: self.device.underruns.load(Ordering::Relaxed),
                     callback: if self.device.callbacks.load(Ordering::Relaxed) > 0 {
-                        PERIOD
+                        self.period
                     } else {
                         0
                     },
@@ -110,28 +111,30 @@ fn builder() -> EngineBuilder {
     })
 }
 
-/// Runs for `secs`; returns (median queued frames once settled, device
-/// underruns once settled).
-fn run(paced: bool, secs: u64) -> (usize, u64) {
+/// Runs for `secs` with a device taking `period` frames per wake-up;
+/// returns (median queued frames once settled, device underruns once
+/// settled).
+fn run(paced: bool, secs: u64, period: usize) -> (usize, u64) {
     let (out, mut cons) = rtrb::RingBuffer::<f32>::new(RING_FRAMES * OC);
     let device = Arc::new(Device::default());
     let d = device.clone();
-    // The device: 480 frames every 10 ms, on a steady clock.
+    // The device: `period` frames per wake-up, on a steady clock.
+    let tick = Duration::from_secs_f64(period as f64 / f64::from(RATE));
     let dev_thread = std::thread::spawn(move || {
         let start = Instant::now();
         let mut n = 0u32;
         while !d.stop.load(Ordering::Relaxed) {
             n += 1;
-            let due = start + Duration::from_millis(10) * n;
+            let due = start + tick * n;
             if let Some(wait) = due.checked_duration_since(Instant::now()) {
                 std::thread::sleep(wait);
             }
             let have = cons.slots();
             d.levels.lock().expect("levels").push(have / OC);
-            if have < PERIOD * OC {
+            if have < period * OC {
                 d.underruns.fetch_add(1, Ordering::Relaxed);
             }
-            if let Ok(c) = cons.read_chunk(have.min(PERIOD * OC)) {
+            if let Ok(c) = cons.read_chunk(have.min(period * OC)) {
                 c.commit_all();
             }
             d.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -142,6 +145,7 @@ fn run(paced: bool, secs: u64) -> (usize, u64) {
             out,
             device: device.clone(),
             pacer: paced.then(|| Pacer::new(Instant::now())),
+            period,
         }),
         MultiConfig {
             sample_rate: RATE,
@@ -182,7 +186,7 @@ fn run(paced: bool, secs: u64) -> (usize, u64) {
     let median = levels[levels.len() / 2];
     let late = device.underruns.load(Ordering::Relaxed) - settled_underruns.unwrap_or(0);
     eprintln!(
-        "{}: median queue {median} frames ({:.1} ms), {late} underruns once settled",
+        "{} ({period}-frame period): median queue {median} frames ({:.1} ms), {late} underruns once settled",
         if paced { "paced" } else { "unpaced" },
         median as f64 / f64::from(RATE) * 1000.0
     );
@@ -191,7 +195,7 @@ fn run(paced: bool, secs: u64) -> (usize, u64) {
 
 #[test]
 fn the_mixer_keeps_little_queued_for_a_period_based_device() {
-    let (queued, late) = run(true, 5);
+    let (queued, late) = run(true, 5, PERIOD);
     // One period plus the cushion: ~15 ms on a calm machine. A busy one
     // (CI) may grow the cushion, but never past its cap (~45 ms), far
     // below the ~170 ms of the unpaced mixer.
@@ -206,6 +210,19 @@ fn the_mixer_keeps_little_queued_for_a_period_based_device() {
 #[test]
 fn without_pacing_the_whole_buffer_fills() {
     // What the Windows build did: ~170 ms queued.
-    let (queued, _) = run(false, 3);
+    let (queued, _) = run(false, 3, PERIOD);
     assert!(queued > RING_FRAMES - 4 * PERIOD, "queued {queued} frames");
+}
+
+#[test]
+fn a_short_device_period_keeps_even_less_queued() {
+    // The Windows low-latency output: 128 frames (2.67 ms) per wake-up.
+    let short = 128;
+    let (queued, late) = run(true, 5, short);
+    assert!(
+        queued <= short + (Pacer::MAX_MARGIN + 1) * BLOCK,
+        "queued {queued} frames"
+    );
+    assert!(queued >= short, "enough for a whole period ({queued})");
+    assert!(late <= 3, "{late} underruns once settled");
 }
