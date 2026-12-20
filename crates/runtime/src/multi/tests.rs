@@ -158,16 +158,24 @@ fn removing_an_app_stops_its_sound() {
     let ctl = MultiHost::spawn(
         Box::new(Recorder {
             out: out.clone(),
-            left: 4000,
+            left: 20_000,
         }),
         cfg(),
     );
     ctl.add_app(7, app_input(480_000, 0.4), builder(), Mix::default());
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(ctl.apps().snapshot().iter().any(|a| a.key == 7), "listed");
+    // (Waits rather than fixed sleeps: a busy machine builds engines slowly.)
+    let wait = |what: &str, ok: &dyn Fn() -> bool| {
+        let t = std::time::Instant::now();
+        while !ok() {
+            assert!(t.elapsed() < Duration::from_secs(10), "{what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("listed", &|| {
+        ctl.apps().snapshot().iter().any(|a| a.key == 7)
+    });
     ctl.remove_app(7);
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(ctl.apps().snapshot().is_empty(), "removed");
+    wait("removed", &|| ctl.apps().snapshot().is_empty());
     let before = out.lock().expect("out").len();
     std::thread::sleep(Duration::from_millis(200));
     let after = out.lock().expect("out").clone();
@@ -464,11 +472,14 @@ fn the_home_screen_meters_show_what_apps_play() {
     // The busiest moment the home screen saw during the run.
     let best = Arc::new(Mutex::new(crate::StatusSnapshot::default()));
     let b2 = best.clone();
-    run(1500, move |c| {
+    let done = Arc::new(AtomicBool::new(false));
+    let d2 = done.clone();
+    run(6000, move |c| {
         let status = c.status().clone();
         c.add_app(1, app_input(240_000, 0.4), builder(), Mix::default());
         std::thread::spawn(move || {
-            for _ in 0..400 {
+            // Until the run ends (however long a busy machine takes).
+            while !d2.load(Ordering::Relaxed) {
                 let snap = status.snapshot();
                 let mut b = b2.lock().expect("b");
                 if snap.in_peak[0] > b.in_peak[0] {
@@ -479,6 +490,7 @@ fn the_home_screen_meters_show_what_apps_play() {
             }
         });
     });
+    done.store(true, Ordering::Relaxed);
     let snap = best.lock().expect("b").clone();
     assert!(
         snap.in_peak[0] > 0.01 && snap.in_peak[1] > 0.01,

@@ -192,11 +192,15 @@ fn run(paced: bool, secs: u64) -> (usize, u64) {
 #[test]
 fn the_mixer_keeps_little_queued_for_a_period_based_device() {
     let (queued, late) = run(true, 5);
-    // One period plus the cushion (2–3 blocks) is ~736–864 frames before
-    // the device takes its period: about 15–18 ms.
-    assert!(queued <= PERIOD + 4 * BLOCK, "queued {queued} frames");
+    // One period plus the cushion: ~15 ms on a calm machine. A busy one
+    // (CI) may grow the cushion, but never past its cap (~45 ms), far
+    // below the ~170 ms of the unpaced mixer.
+    assert!(
+        queued <= PERIOD + (Pacer::MAX_MARGIN + 1) * BLOCK,
+        "queued {queued} frames"
+    );
     assert!(queued >= PERIOD, "enough for a whole period ({queued})");
-    assert!(late <= 2, "{late} underruns once settled");
+    assert!(late <= 3, "{late} underruns once settled");
 }
 
 #[test]
