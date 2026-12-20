@@ -184,9 +184,30 @@ struct Shared {
     /// Device-side buffering reported by the stream timestamps (µs).
     in_device_us: AtomicU64,
     out_device_us: AtomicU64,
+    /// Largest output callback seen (samples, all channels).
+    out_callback_samples: AtomicU64,
+    /// Glitches the device reported (the stream keeps running).
+    glitches: AtomicU64,
+}
+
+/// Stream errors after which the stream carries on by itself.
+fn is_glitch(kind: cpal::ErrorKind) -> bool {
+    matches!(kind, cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged)
 }
 
 impl Shared {
+    /// A stream reported a problem. A glitch (underrun/overrun) or an
+    /// automatic reroute leaves the stream running; only real failures
+    /// make the backend reopen the device. (Reopening on every glitch made
+    /// one glitch cause the next, piling up delay.)
+    fn stream_error(&self, what: &str, e: &cpal::Error) {
+        if is_glitch(e.kind()) {
+            self.glitches.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.fail(format!("{what}: {e}"));
+        }
+    }
+
     fn fail(&self, msg: String) {
         if let Ok(mut e) = self.error.lock() {
             e.get_or_insert(msg);
@@ -228,6 +249,107 @@ pub struct CpalBackend {
     /// (per-app mixing); `cfg.capture` only names the device to avoid
     /// playing to.
     playback_only: bool,
+    /// Playback only: how much output to keep queued (nothing else paces
+    /// the mixer, so without this it would fill the whole ring: ~170 ms).
+    pacer: Pacer,
+}
+
+/// What [`Pacer::wait_until_fits`] needs to know about the output.
+pub struct Paced<Q, F> {
+    /// Frames queued for the device now.
+    pub queued: Q,
+    /// Device underruns so far.
+    pub underruns: u64,
+    /// Largest device callback (frames; 0 if none yet).
+    pub callback: usize,
+    pub block: usize,
+    pub rate: u32,
+    /// Frames about to be written.
+    pub frames: usize,
+    /// The device failed.
+    pub failed: F,
+}
+
+/// How much output a playback-only stream keeps queued: one device
+/// callback's worth plus a cushion of engine blocks. The cushion grows by a
+/// block each time the device runs dry, and shrinks again after a calm
+/// half minute.
+#[derive(Debug, Clone)]
+pub struct Pacer {
+    margin: usize,
+    seen_underruns: u64,
+    calm_since: Instant,
+    started: Instant,
+}
+
+impl Pacer {
+    pub const MIN_MARGIN: usize = 2;
+    pub const MAX_MARGIN: usize = 12;
+    const CALM: Duration = Duration::from_secs(30);
+    /// Underruns while the stream starts up don't count.
+    const SETTLE: Duration = Duration::from_millis(1000);
+
+    pub fn new(now: Instant) -> Self {
+        Self {
+            margin: Self::MIN_MARGIN,
+            seen_underruns: 0,
+            calm_since: now,
+            started: now,
+        }
+    }
+
+    /// Cushion in blocks.
+    pub fn margin(&self) -> usize {
+        self.margin
+    }
+
+    /// Account for the device's underrun count so far.
+    pub fn update(&mut self, underruns: u64, now: Instant) {
+        if underruns > self.seen_underruns {
+            self.seen_underruns = underruns;
+            if now.duration_since(self.started) >= Self::SETTLE {
+                self.margin = (self.margin + 1).min(Self::MAX_MARGIN);
+            }
+            self.calm_since = now;
+        } else if now.duration_since(self.calm_since) >= Self::CALM
+            && self.margin > Self::MIN_MARGIN
+        {
+            self.margin -= 1;
+            self.calm_since = now;
+        }
+    }
+
+    /// Wait until `p.frames` more fit under the target (false: the device
+    /// stopped taking audio before `deadline`, or failed).
+    pub fn wait_until_fits<Q: Fn() -> usize, F: Fn() -> bool>(
+        &mut self,
+        p: &Paced<Q, F>,
+        deadline: Instant,
+    ) -> bool {
+        self.update(p.underruns, Instant::now());
+        let target = self
+            .target_frames(p.callback, p.block, p.rate)
+            .max(p.frames);
+        while (p.queued)() + p.frames > target {
+            if Instant::now() > deadline || (p.failed)() {
+                return false;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+        true
+    }
+
+    /// Frames to keep queued, given the device's callback size (frames,
+    /// 0 if not known yet) and the engine block.
+    pub fn target_frames(&self, callback: usize, block: usize, rate: u32) -> usize {
+        // Until the first callback, assume the usual 10 ms period.
+        let callback = if callback == 0 {
+            rate as usize / 100
+        } else {
+            callback
+        };
+        callback.max(block) + self.margin * block
+    }
 }
 
 struct ScreamRx {
@@ -279,6 +401,7 @@ impl CpalBackend {
             in_reads: 0,
             last_activity: 0,
             last_activity_at: Instant::now(),
+            pacer: Pacer::new(Instant::now()),
         };
         me.connect()?;
         Ok(me)
@@ -332,9 +455,17 @@ impl CpalBackend {
             .default_output_config()
             .map(|c| c.sample_format())
             .unwrap_or(SampleFormat::F32);
+        // (Linux runs this backend only for checks and tests, through ALSA's
+        // PulseAudio/PipeWire plugins, which glitch with tiny periods: ask
+        // for 10 ms there. Windows and macOS take one engine block.)
+        let out_frames = if cfg!(target_os = "linux") {
+            self.cfg.block.max(self.cfg.sample_rate as usize / 100)
+        } else {
+            self.cfg.block
+        };
         let out_buffer = out_dev
             .default_output_config()
-            .map(|c| buffer_for(c.buffer_size(), self.cfg.block))
+            .map(|c| buffer_for(c.buffer_size(), out_frames))
             .unwrap_or_default();
 
         let rate = self.cfg.sample_rate;
@@ -522,7 +653,7 @@ where
                 }
             }
         },
-        move |e| s2.fail(format!("capture: {e}")),
+        move |e| s2.stream_error("capture", &e),
         Some(Duration::from_secs(5)),
     )
     .map_err(|e| format!("open capture \"{dev}\": {e}"))
@@ -557,6 +688,8 @@ where
     dev.build_output_stream::<T, _, _>(
         *cfg,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
+            s1.out_callback_samples
+                .fetch_max(data.len() as u64, Ordering::Relaxed);
             let ts = info.timestamp();
             let us = ts.playback.duration_since(ts.callback).as_micros();
             s1.out_device_us
@@ -576,7 +709,7 @@ where
                 *d = T::EQUILIBRIUM;
             }
         },
-        move |e| s2.fail(format!("playback: {e}")),
+        move |e| s2.stream_error("playback", &e),
         Some(Duration::from_secs(5)),
     )
     .map_err(|e| format!("open playback \"{dev}\": {e}"))
@@ -682,6 +815,28 @@ impl Backend for CpalBackend {
             return Err(BackendError::Disconnected("not connected".into()));
         };
         let deadline = Instant::now() + Duration::from_millis(500);
+        if self.playback_only {
+            // Keep only what's needed queued: wait until this block fits
+            // under the target.
+            let oc = self.cfg.out_channels.max(1);
+            let shared = &self.shared;
+            let capacity = self.out_capacity;
+            let fits = self.pacer.wait_until_fits(
+                &Paced {
+                    queued: || (capacity - out.slots()) / oc,
+                    underruns: shared.underruns.load(Ordering::Relaxed),
+                    callback: shared.out_callback_samples.load(Ordering::Relaxed) as usize / oc,
+                    block: self.cfg.block,
+                    rate: self.cfg.sample_rate,
+                    frames: buf.len() / oc,
+                    failed: || shared.failed.load(Ordering::Acquire),
+                },
+                deadline,
+            );
+            if !fits {
+                return Err(BackendError::Disconnected("playback stalled".into()));
+            }
+        }
         while out.slots() < buf.len() {
             if Instant::now() > deadline || self.shared.failed.load(Ordering::Acquire) {
                 return Err(BackendError::Disconnected("playback stalled".into()));
@@ -719,6 +874,43 @@ impl Backend for CpalBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glitches_do_not_reopen_the_device() {
+        let shared = Shared::default();
+        shared.stream_error("playback", &cpal::ErrorKind::Xrun.into());
+        shared.stream_error("playback", &cpal::ErrorKind::DeviceChanged.into());
+        assert!(!shared.failed.load(Ordering::Relaxed));
+        assert_eq!(shared.glitches.load(Ordering::Relaxed), 2);
+        shared.stream_error("playback", &cpal::ErrorKind::DeviceNotAvailable.into());
+        assert!(shared.failed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn playback_keeps_only_a_callback_and_a_cushion_queued() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        // 10 ms callbacks at 48 kHz, 128-frame blocks: 480 + 2 × 128.
+        assert_eq!(p.target_frames(480, 128, 48_000), 736);
+        // Unknown callback size: assume 10 ms.
+        assert_eq!(p.target_frames(0, 128, 48_000), 736);
+        // Underruns at start-up don't grow it.
+        p.update(3, t0 + Duration::from_millis(100));
+        assert_eq!(p.margin(), Pacer::MIN_MARGIN);
+        // Later ones do, one block each time…
+        p.update(4, t0 + Duration::from_secs(2));
+        p.update(5, t0 + Duration::from_secs(3));
+        assert_eq!(p.margin(), Pacer::MIN_MARGIN + 2);
+        // …and a calm half minute gives one back.
+        p.update(5, t0 + Duration::from_secs(20));
+        assert_eq!(p.margin(), Pacer::MIN_MARGIN + 2);
+        p.update(5, t0 + Duration::from_secs(34));
+        assert_eq!(p.margin(), Pacer::MIN_MARGIN + 1);
+        for k in 0..100 {
+            p.update(6 + k, t0 + Duration::from_secs(40 + k));
+        }
+        assert_eq!(p.margin(), Pacer::MAX_MARGIN);
+    }
 
     #[test]
     fn channel_maps_follow_os_order() {
