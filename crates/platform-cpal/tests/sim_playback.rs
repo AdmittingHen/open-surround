@@ -115,6 +115,10 @@ fn builder() -> EngineBuilder {
 /// returns (median queued frames once settled, device underruns once
 /// settled).
 fn run(paced: bool, secs: u64, period: usize) -> (usize, u64) {
+    // One at a time: each runs a real-time device and an (unoptimised)
+    // engine, and small CI machines starve them when run together.
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let (out, mut cons) = rtrb::RingBuffer::<f32>::new(RING_FRAMES * OC);
     let device = Arc::new(Device::default());
     let d = device.clone();
