@@ -8,6 +8,12 @@ pub fn fill_up_to(queued: usize, free: usize, target: usize) -> usize {
     target.saturating_sub(queued).min(free)
 }
 
+/// How full to keep Windows' buffer: one period plus some slack for our
+/// thread to wake up — two blocks, or a second period if that is less.
+pub fn fill_target(period: usize, block: usize) -> usize {
+    (2 * period).min(period + 2 * block)
+}
+
 /// Pick the period: the smallest the device allows that is a whole number
 /// of its fundamental steps and not below one engine block (smaller would
 /// only add wake-ups). `None` if it is no shorter than the default.
@@ -21,6 +27,14 @@ pub fn choose_period(min: u32, fundamental: u32, default: u32, block: u32) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_buffer_target() {
+        // 10 ms periods: 480 + 256 (15 ms), not 960 (20 ms).
+        assert_eq!(fill_target(480, 128), 736);
+        // 2.67 ms periods: two periods (256) is less than 128 + 256.
+        assert_eq!(fill_target(128, 128), 256);
+    }
 
     #[test]
     fn windows_buffer_holds_about_two_periods() {

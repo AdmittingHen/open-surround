@@ -144,6 +144,46 @@ pub fn capture_rate(src: &CaptureSource) -> Option<u32> {
 
 /// Current rate of a playback device (per-app mixing runs at the rate of
 /// the device apps play to).
+/// The device processed audio plays on: the chosen one, else the system
+/// default, else any, never the capture device itself.
+fn resolve_output_device(
+    output: Option<&str>,
+    capture: &str,
+) -> Result<cpal::Device, BackendError> {
+    let host = cpal::default_host();
+    if let Some(d) = output
+        .filter(|n| *n != capture)
+        .and_then(|n| find_device(n, true))
+    {
+        return Ok(d);
+    }
+    if let Some(d) = host
+        .default_output_device()
+        .filter(|d| d.to_string() != capture)
+    {
+        return Ok(d);
+    }
+    host.output_devices()
+        .ok()
+        .and_then(|mut it| it.find(|d| d.to_string() != capture))
+        .ok_or_else(|| {
+            BackendError::Disconnected(
+                "no speakers or headphones found to send processed audio to".into(),
+            )
+        })
+}
+
+/// The sample rate of the device processed audio will play on (per-app
+/// mixing runs at it: apps are captured at any rate, and the output then
+/// needs no conversion).
+pub fn playback_rate(output: Option<&str>, capture: &str) -> Option<u32> {
+    resolve_output_device(output, capture)
+        .ok()?
+        .default_output_config()
+        .ok()
+        .map(|c| c.sample_rate())
+}
+
 pub fn output_rate(name: &str) -> Option<u32> {
     find_device(name, true)?
         .default_output_config()
@@ -262,6 +302,10 @@ pub struct CpalBackend {
     /// apps' audio reaches us in small steps.
     #[cfg(windows)]
     cable_fast: Option<lowlat::LowLatencyOut>,
+    /// Windows: why our own output couldn't be used (shown on the Device
+    /// screen).
+    #[cfg(windows)]
+    output_note: Option<String>,
 }
 
 /// What [`Pacer::wait_until_fits`] needs to know about the output.
@@ -416,6 +460,8 @@ impl CpalBackend {
             lowlat: None,
             #[cfg(windows)]
             cable_fast: None,
+            #[cfg(windows)]
+            output_note: None,
         };
         me.connect()?;
         Ok(me)
@@ -432,31 +478,7 @@ impl CpalBackend {
     }
 
     fn resolve_output(&self) -> Result<cpal::Device, BackendError> {
-        let capture = self.cfg.capture.device_name();
-        let host = cpal::default_host();
-        if let Some(d) = self
-            .cfg
-            .output
-            .as_deref()
-            .filter(|n| *n != capture)
-            .and_then(|n| find_device(n, true))
-        {
-            return Ok(d);
-        }
-        if let Some(d) = host
-            .default_output_device()
-            .filter(|d| d.to_string() != capture)
-        {
-            return Ok(d);
-        }
-        host.output_devices()
-            .ok()
-            .and_then(|mut it| it.find(|d| d.to_string() != capture))
-            .ok_or_else(|| {
-                BackendError::Disconnected(
-                    "no speakers or headphones found to send processed audio to".into(),
-                )
-            })
+        resolve_output_device(self.cfg.output.as_deref(), self.cfg.capture.device_name())
     }
 
     fn connect(&mut self) -> Result<(), BackendError> {
@@ -466,6 +488,7 @@ impl CpalBackend {
         {
             self.lowlat = None;
             self.cable_fast = None;
+            self.output_note = None;
         }
         self.shared = Arc::new(Shared::default());
         let out_dev = self.resolve_output()?;
@@ -555,7 +578,7 @@ impl CpalBackend {
                 ) {
                     Ok(l) => self.lowlat = Some(l),
                     Err((why, back)) => {
-                        eprintln!("open-surround: regular output ({why})");
+                        self.output_note = Some(why);
                         cons = Some(back.unwrap_or_else(|| {
                             // The ring was lost with a failed start: a new one.
                             let (p, c) = rtrb::RingBuffer::<f32>::new(out_capacity);
@@ -775,18 +798,23 @@ where
 impl Backend for CpalBackend {
     fn name(&self) -> String {
         #[cfg(windows)]
-        if self.lowlat.is_some() || self.cable_fast.is_some() {
-            // Shown on the Device screen, so the faster path is visible.
+        if self.playback_only {
+            // Shown on the Device screen: which periods are in use, and why
+            // not shorter.
             let ms = |p: u32| f64::from(p) * 1000.0 / f64::from(self.cfg.sample_rate.max(1));
+            let out = match (&self.lowlat, &self.output_note) {
+                (Some(l), _) => match &l.short_period {
+                    Ok(()) => format!("low latency, {:.1} ms period", ms(l.period)),
+                    Err(why) => format!("{:.1} ms period: {why}", ms(l.period)),
+                },
+                (None, Some(why)) => format!("regular output: {why}"),
+                (None, None) => "regular output".into(),
+            };
             let cable = self
                 .cable_fast
                 .as_ref()
                 .map(|c| format!(" · cable at {:.1} ms", ms(c.period)))
                 .unwrap_or_default();
-            let out = self.lowlat.as_ref().map_or_else(
-                || "10 ms period".into(),
-                |l| format!("low latency, {:.1} ms period", ms(l.period)),
-            );
             return format!(
                 "{} → {} ({out}{cable})",
                 self.cfg.capture.device_name(),

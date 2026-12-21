@@ -896,7 +896,11 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             && platform_cpal::procloop::supported()
         {
             let device = src.device_name().to_owned();
-            let rate = platform_cpal::output_rate(&device).unwrap_or(48_000);
+            // Run at the headphones' rate: apps are captured at any rate,
+            // and the low-latency output needs the device's own rate.
+            let rate = platform_cpal::playback_rate(settings.output_device.as_deref(), &device)
+                .or_else(|| platform_cpal::output_rate(&device))
+                .unwrap_or(48_000);
             let channels = platform_cpal::capture_channels(&src).map_or(2, usize::from);
             let (probe, warning) = build_engine(settings, rate);
             let (block, output_layout, out_channels) = (

@@ -16,10 +16,10 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use wasapi::{DeviceEnumerator, Direction, SampleType, TimingMode};
+use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, TimingMode, WaveFormat};
 
 use crate::Shared;
-use crate::period::{choose_period, fill_up_to};
+use crate::period::{choose_period, fill_target, fill_up_to};
 
 /// A running low-latency output; stops when dropped.
 pub(crate) struct LowLatencyOut {
@@ -27,6 +27,9 @@ pub(crate) struct LowLatencyOut {
     thread: Option<JoinHandle<()>>,
     /// Device period in frames (for display / pacing).
     pub period: u32,
+    /// At the device's shortest period, or why not (shown on the Device
+    /// screen).
+    pub short_period: Result<(), String>,
 }
 
 impl Drop for LowLatencyOut {
@@ -50,7 +53,8 @@ pub(crate) fn start(
     shared: Arc<Shared>,
 ) -> Result<LowLatencyOut, (String, Option<rtrb::Consumer<f32>>)> {
     let stop = Arc::new(AtomicBool::new(false));
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, (String, rtrb::Consumer<f32>)>>();
+    type Ready = Result<(u32, Result<(), String>), (String, rtrb::Consumer<f32>)>;
+    let (ready_tx, ready_rx) = mpsc::channel::<Ready>();
     let name = name.to_owned();
     let t_stop = stop.clone();
     let thread = std::thread::Builder::new()
@@ -62,17 +66,18 @@ pub(crate) fn start(
                     let _ = ready_tx.send(Err((e, cons)));
                 }
                 Ok(o) => {
-                    let _ = ready_tx.send(Ok(o.period));
-                    render(o, cons, channels, &shared, &t_stop);
+                    let _ = ready_tx.send(Ok((o.period, o.short_period.clone())));
+                    render(o, cons, channels, block, &shared, &t_stop);
                 }
             }
         })
         .map_err(|e| (e.to_string(), None))?;
     match ready_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(period)) => Ok(LowLatencyOut {
+        Ok(Ok((period, short_period))) => Ok(LowLatencyOut {
             stop,
             thread: Some(thread),
             period,
+            short_period,
         }),
         Ok(Err((e, cons))) => {
             let _ = thread.join();
@@ -94,7 +99,12 @@ pub(crate) fn keep_fast(name: &str, rate: u32, block: usize) -> Option<LowLatenc
     let shared = Arc::new(Shared::default());
     let (_never_fed, cons) = rtrb::RingBuffer::<f32>::new(2);
     match start(name, rate, 2, block, cons, shared) {
-        Ok(l) => Some(l),
+        Ok(l) if l.short_period.is_ok() => Some(l),
+        Ok(l) => {
+            let why = l.short_period.clone().err().unwrap_or_default();
+            eprintln!("open-surround: \"{name}\" stays at its usual period ({why})");
+            None
+        }
         Err((why, _)) => {
             eprintln!("open-surround: \"{name}\" stays at its usual period ({why})");
             None
@@ -109,6 +119,8 @@ struct Opened {
     period: u32,
     device_channels: usize,
     rate: u32,
+    /// Running at the shortest period, or why not.
+    short_period: Result<(), String>,
 }
 
 fn open(name: &str, rate: u32, channels: usize, block: u32) -> Result<Opened, String> {
@@ -122,29 +134,76 @@ fn open(name: &str, rate: u32, channels: usize, block: u32) -> Result<Opened, St
         .flatten()
         .find(|d| d.get_friendlyname().is_ok_and(|n| n == name))
         .ok_or_else(|| format!("\"{name}\" not found"))?;
+
+    // First choice: the device's shortest period (IAudioClient3).
+    let why_not = match fast(&device, rate, channels, block) {
+        Ok(o) => return Ok(o),
+        Err(why) => why,
+    };
+
+    // Otherwise its usual period, but still driven here: only ~2 periods
+    // sit in Windows' buffer (the regular output keeps it full).
+    let mut client = device.get_iaudioclient().map_err(e)?;
+    let format = WaveFormat::new(
+        32,
+        32,
+        SampleType::Float,
+        rate as usize,
+        channels,
+        Some(layout_detect::winmask::mask_for(channels)),
+    );
+    client
+        .initialize_client(
+            &format,
+            Direction::Render,
+            StreamMode::EventsShared {
+                autoconvert: true,
+                buffer_duration_hns: 0,
+            },
+            None,
+        )
+        .map_err(e)?;
+    let (default_hns, _) = client.get_device_period().map_err(e)?;
+    let period = ((default_hns.max(0) as u64 * u64::from(rate)) / 10_000_000).max(1) as u32;
+    let event = client.set_get_eventhandle().map_err(e)?;
+    let render = client.get_audiorenderclient().map_err(e)?;
+    Ok(Opened {
+        client,
+        render,
+        event,
+        period,
+        device_channels: channels,
+        rate,
+        short_period: Err(why_not),
+    })
+}
+
+/// The device at its shortest shared-mode period, in its own mix format.
+fn fast(device: &wasapi::Device, rate: u32, channels: usize, block: u32) -> Result<Opened, String> {
+    let e = |e: wasapi::WasapiError| e.to_string();
     let mut client = device.get_iaudioclient().map_err(e)?;
     let mix = client.get_mixformat().map_err(e)?;
     if mix.get_samplespersec() != rate {
         return Err(format!(
-            "device runs at {} Hz, the engine at {rate} Hz",
+            "it runs at {} Hz, Open Surround at {rate} Hz",
             mix.get_samplespersec()
         ));
     }
     if mix.get_subformat().map_err(e)? != SampleType::Float || mix.get_bitspersample() != 32 {
-        return Err("device mix format is not 32-bit float".into());
+        return Err("its mix format isn't 32-bit float".into());
     }
     let device_channels = usize::from(mix.get_nchannels());
     if device_channels < channels {
         return Err(format!(
-            "device has {device_channels} channels, the engine writes {channels}"
+            "it has {device_channels} channels, we play {channels}"
         ));
     }
     let p = client.get_shared_mode_engine_period(&mix).map_err(e)?;
     let period = choose_period(p.min, p.fundamental, p.default, block)
-        .ok_or_else(|| format!("no shorter period than {} frames", p.default))?;
+        .ok_or_else(|| "its driver offers no shorter period".to_owned())?;
     client
         .initialize_shared_audio_stream(&mix, TimingMode::Events, period)
-        .map_err(e)?;
+        .map_err(|err| format!("another app holds its period ({err})"))?;
     let event = client.set_get_eventhandle().map_err(e)?;
     let render = client.get_audiorenderclient().map_err(e)?;
     Ok(Opened {
@@ -154,6 +213,7 @@ fn open(name: &str, rate: u32, channels: usize, block: u32) -> Result<Opened, St
         period,
         device_channels,
         rate,
+        short_period: Ok(()),
     })
 }
 
@@ -161,6 +221,7 @@ fn render(
     o: Opened,
     mut cons: rtrb::Consumer<f32>,
     channels: usize,
+    block: usize,
     shared: &Shared,
     stop: &AtomicBool,
 ) {
@@ -193,9 +254,13 @@ fn render(
                 break;
             }
         };
-        // Keep about two periods in Windows' buffer, not all of it (it may
-        // be much larger than that).
-        let free = fill_up_to(buffer_frames - free, free, 2 * o.period as usize);
+        // Keep about a period and a bit in Windows' buffer, not all of it
+        // (it may be much larger than that).
+        let free = fill_up_to(
+            buffer_frames - free,
+            free,
+            fill_target(o.period as usize, block),
+        );
         if free == 0 {
             continue;
         }
