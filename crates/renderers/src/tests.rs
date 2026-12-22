@@ -657,3 +657,74 @@ fn output_volume_changes_glide() {
     let db = 20.0 * (level(&b) / level(&a)).log10();
     assert!((db + 12.0).abs() < 0.5, "{db}");
 }
+
+/// Average power spectrum (both channels) in Welch segments of `n`.
+fn spectrum(x: &[f32], channels: usize, n: usize) -> Vec<f32> {
+    let fft = realfft::RealFftPlanner::<f32>::new().plan_fft_forward(n);
+    let mut acc = vec![0.0f32; n / 2 + 1];
+    let win: Vec<f32> = (0..n)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
+        .collect();
+    for c in 0..2.min(channels) {
+        let ch = channel(x, channels, c);
+        for seg in ch.chunks_exact(n).step_by(1) {
+            let mut buf: Vec<f32> = seg.iter().zip(&win).map(|(a, w)| a * w).collect();
+            let mut out = fft.make_output_vec();
+            fft.process(&mut buf, &mut out).expect("fft");
+            for (a, o) in acc.iter_mut().zip(&out) {
+                *a += o.norm_sqr();
+            }
+        }
+    }
+    acc
+}
+
+#[test]
+fn stereo_through_headphones_has_no_harsh_peaks() {
+    // Independent left/right noise (like most music), surround on, no room.
+    let frames = 48_000 * 8;
+    let l = noise(frames, 11, 0.2);
+    let r = noise(frames, 12, 0.2);
+    let mut input = vec![0.0; frames * DEVICE_CHANNELS];
+    for f in 0..frames {
+        input[f * DEVICE_CHANNELS] = l[f];
+        input[f * DEVICE_CHANNELS + 1] = r[f];
+    }
+    let mut e = engine(dry());
+    let (out, det) = run(&mut e, &input);
+    assert!(!det.mono);
+    // Compare the output's spectrum with the input's, after it settles.
+    let n = 8192;
+    let skip = 48_000 * 2;
+    let sin = spectrum(&input[skip * DEVICE_CHANNELS..], DEVICE_CHANNELS, n);
+    let sout = spectrum(&out[skip * 2..], 2, n);
+    let hz = |k: usize| k as f32 * SR / n as f32;
+    // Sixth-octave bands, relative to 1 kHz.
+    let band = |fc: f32| {
+        let (lo, hi) = (fc / 2f32.powf(1.0 / 12.0), fc * 2f32.powf(1.0 / 12.0));
+        let (mut a, mut b) = (0.0, 0.0);
+        for k in 0..sin.len() {
+            if hz(k) >= lo && hz(k) < hi {
+                a += sout[k];
+                b += sin[k];
+            }
+        }
+        10.0 * (a / b).log10()
+    };
+    let reference = band(1000.0);
+    let mut worst = (0.0f32, 0.0f32);
+    for k in 0..=24 {
+        let fc = 1000.0 * 2f32.powf(k as f32 / 6.0);
+        let rel = band(fc) - reference;
+        assert!(
+            rel < 3.0,
+            "{rel:+.1} dB at {fc:.0} Hz: a harsh peak (the built-in HRTF's pinna \
+             echoes and head treble lift used to give +4 to +6 dB here)"
+        );
+        assert!(rel > -6.0, "{rel:+.1} dB at {fc:.0} Hz: too dull");
+        if rel > worst.0 {
+            worst = (rel, fc);
+        }
+    }
+    eprintln!("largest lift {:+.1} dB at {:.0} Hz", worst.0, worst.1);
+}

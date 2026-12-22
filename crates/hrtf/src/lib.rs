@@ -99,6 +99,8 @@ const PINNA_RHO: [f32; 5] = [0.5, -1.0, 0.5, -0.25, 0.25];
 const PINNA_A: [f32; 5] = [1.0, 5.0, 5.0, 5.0, 5.0];
 const PINNA_B: [f32; 5] = [2.0, 4.0, 7.0, 11.0, 13.0];
 const PINNA_D: [f32; 5] = [1.0, 0.5, 0.5, 0.5, 0.5];
+/// The stereo pair the built-in HRTF is equalised for (degrees).
+const STEREO_PAIR_DEG: f32 = 30.0;
 /// Scale of the pinna echoes (1.0 = paper values; lower is smoother).
 const PINNA_STRENGTH: f32 = 0.6;
 
@@ -110,7 +112,11 @@ pub struct SphericalHead {
     fft_len: usize,
     ir_len: usize,
     name: String,
-    /// Free-field EQ: inverse of the frontal head-shadow magnitude.
+    /// Equalisation so a stereo pair at ±30° sounds neutral: the inverse of
+    /// their average response (both ears, pinna included), smoothed. The
+    /// same for every direction, so it keeps every direction cue; it
+    /// removes the colouring they share (pinna-echo peaks around 4.5, 8
+    /// and 13.5 kHz and the head's treble lift), which made 3–9 kHz harsh.
     eq: Vec<f32>,
 }
 
@@ -127,19 +133,52 @@ impl SphericalHead {
             name: format!("Built-in: {}", size.label()),
             eq: Vec::new(),
         };
-        // Equalize so a frontal source is spectrally flat (averaged over ears),
-        // using the shadow model only so pinna notches are kept elsewhere.
-        let bins = fft_len / 2 + 1;
-        let front = direction(0.0, 0.0);
-        me.eq = (0..bins)
-            .map(|k| {
-                let w = me.bin_omega(k);
-                let l = me.shadow(w, me.incidence(front, true)).norm_sqr();
-                let r = me.shadow(w, me.incidence(front, false)).norm_sqr();
-                1.0 / ((l + r) * 0.5).sqrt().max(1e-3)
-            })
-            .collect();
+        me.eq = me.stereo_pair_eq();
         me
+    }
+
+    /// Inverse of the power response of a ±30° pair (both ears), smoothed
+    /// over a third of an octave so the correction never follows a single
+    /// narrow notch.
+    fn stereo_pair_eq(&self) -> Vec<f32> {
+        let bins = self.fft_len / 2 + 1;
+        let pinna_norm = self.pinna_norm();
+        let mut avg = vec![0.0f32; bins];
+        for az in [STEREO_PAIR_DEG, -STEREO_PAIR_DEG] {
+            let dir = direction(az, 0.0);
+            for left in [true, false] {
+                let theta = self.incidence(dir, left);
+                for (k, p) in avg.iter_mut().enumerate() {
+                    let w = self.bin_omega(k);
+                    let h = self.shadow(w, theta) * self.pinna(w, az, 0.0) * pinna_norm;
+                    *p += h.norm_sqr() / 4.0;
+                }
+            }
+        }
+        let hz = |k: usize| k as f32 * self.sample_rate / self.fft_len as f32;
+        (0..bins)
+            .map(|k| {
+                let f = hz(k).max(20.0);
+                let (lo, hi) = (f / 2f32.powf(1.0 / 6.0), f * 2f32.powf(1.0 / 6.0));
+                let (mut sum, mut n) = (0.0f32, 0usize);
+                for (j, a) in avg.iter().enumerate() {
+                    let fj = hz(j);
+                    if fj >= lo && fj <= hi {
+                        sum += a;
+                        n += 1;
+                    }
+                }
+                let smooth = if n == 0 { avg[k] } else { sum / n as f32 };
+                1.0 / smooth.sqrt().max(1e-3)
+            })
+            .collect()
+    }
+
+    /// Keeps the pinna echoes from changing the overall level.
+    fn pinna_norm(&self) -> f32 {
+        1.0 / (1.0 + PINNA_RHO.iter().sum::<f32>() * PINNA_STRENGTH)
+            .abs()
+            .max(0.5)
     }
 
     pub fn size(&self) -> HeadSize {
@@ -224,10 +263,7 @@ impl HrtfSource for SphericalHead {
         let bins = self.fft_len / 2 + 1;
         // Pinna echoes scale with the measured 44.1 kHz delays; normalise the
         // overall level so the pinna does not change loudness on average.
-        let pinna_norm = 1.0
-            / (1.0 + PINNA_RHO.iter().sum::<f32>() * PINNA_STRENGTH)
-                .abs()
-                .max(0.5);
+        let pinna_norm = self.pinna_norm();
 
         let make_ear = |left: bool| -> Vec<f32> {
             let theta = self.incidence(dir, left);
