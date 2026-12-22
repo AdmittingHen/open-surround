@@ -628,6 +628,15 @@ impl Engine {
                 &mut self.feeds,
                 &mut self.lfe,
             );
+            // Virtual speakers moved nearer or farther by hand.
+            for (feed, level) in self.feeds.iter_mut().zip(crate::speakers::levels(&lp)) {
+                if (level - 1.0).abs() > 1e-4 {
+                    feed.iter_mut().for_each(|s| *s *= level);
+                }
+            }
+            // Real speakers: where each slot should sound from.
+            self.speaker_out
+                .set_targets(crate::speakers::speaker_targets(&lp));
         }
 
         let rendered = !(self.bypass.surround && self.placement.is_none());

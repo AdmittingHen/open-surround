@@ -779,3 +779,92 @@ fn surround_and_dynamic_resets() {
         );
     }
 }
+
+fn capture_tall(app: &App, name: &str, height: f32) {
+    let path = out_dir().join(format!("{name}.png"));
+    for entry in std::fs::read_dir(out_dir()).expect("read dir").flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&format!("{name}-"))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    let mut ui = Simulator::with_size(
+        IcedSettings::default(),
+        iced::Size::new(SIZE.width, height),
+        app.view(),
+    );
+    let snap = ui.snapshot(&Theme::Dark).expect("render");
+    assert!(snap.matches_image(path).expect("png"));
+}
+
+#[test]
+fn speaker_placement() {
+    use open_surround::{SpeakerPick, SpeakerView};
+    use renderers::speakers::{BL, FL, SL};
+    let mut app = rich_app();
+    app.screen = Screen::Surround;
+    app.follow_detected = false;
+
+    // Headphones, 5.1: drag the side left speaker round and nearer.
+    let _ = app.update(Message::SurroundTab(Layout::Surround51));
+    let pick = SpeakerPick::Sound(SL);
+    let _ = app.update(Message::SpeakerSelect(Some(pick)));
+    let _ = app.update(Message::SpeakerDrag(pick, 75.4, 1.23));
+    // Only shown while dragging…
+    assert!(app.settings.layout_params(Layout::Surround51).spots[SL].is_none());
+    assert_eq!(app.speaker_spot(pick).azimuth_deg, 75.0);
+    let _ = app.update(Message::SpeakerDrop);
+    // …saved when let go, with its twin (5.1 surrounds may come on the
+    // back channels).
+    let p = app.settings.layout_params(Layout::Surround51);
+    let s = p.spots[SL].expect("placed");
+    assert_eq!((s.azimuth_deg, s.distance_m), (75.0, 1.25));
+    assert_eq!(p.spots[BL], p.spots[SL]);
+    let _ = app.update(Message::SpeakerHeight(20.0));
+    assert_eq!(
+        app.settings.layout_params(Layout::Surround51).spots[SL]
+            .expect("placed")
+            .elevation_deg,
+        20.0
+    );
+    // A front speaker moved a little wider too.
+    let _ = app.update(Message::SpeakerDrag(SpeakerPick::Sound(FL), 40.0, 2.0));
+    let _ = app.update(Message::SpeakerDrop);
+    let _ = app.update(Message::SpeakerSelect(Some(pick)));
+    capture_tall(&app, "speaker-placement-headphones", 1900.0);
+
+    let _ = app.update(Message::SpeakerResetOne);
+    let p = app.settings.layout_params(Layout::Surround51);
+    assert!(p.spots[SL].is_none() && p.spots[BL].is_none() && p.spots[FL].is_some());
+    let _ = app.update(Message::SpeakerResetAll);
+    assert!(
+        app.settings
+            .layout_params(Layout::Surround51)
+            .spots
+            .iter()
+            .all(Option::is_none)
+    );
+
+    // Real 7.1 speakers: the right surround stands nearer, further back.
+    app.settings.global.output_mode = renderers::OutputMode::SurroundSpeakers;
+    app.settings.speaker_layout = "7.1".into();
+    let _ = app.update(Message::SpeakerView(SpeakerView::Real));
+    let sr = Channel::SideRight as usize;
+    let _ = app.update(Message::SpeakerSelect(Some(SpeakerPick::Real(sr))));
+    let _ = app.update(Message::SpeakerDrag(SpeakerPick::Real(sr), -120.0, 1.2));
+    let _ = app.update(Message::SpeakerDrop);
+    let s = app.settings.global.speaker_spots[sr].expect("placed");
+    assert_eq!((s.azimuth_deg, s.distance_m), (-120.0, 1.2));
+    capture_tall(&app, "speaker-placement-real", 1900.0);
+    let _ = app.update(Message::SpeakerResetAll);
+    assert!(
+        app.settings
+            .global
+            .speaker_spots
+            .iter()
+            .all(Option::is_none)
+    );
+}

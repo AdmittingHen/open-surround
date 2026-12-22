@@ -207,6 +207,24 @@ pub struct Notice {
     pub text: String,
 }
 
+/// Which set of speakers the placement canvas shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerView {
+    /// Where each channel should sound from (virtual speakers).
+    Sound,
+    /// Where the real speakers stand (surround-speaker mode).
+    Real,
+}
+
+/// A speaker on the placement canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpeakerPick {
+    /// A virtual speaker (slot, see `renderers::speakers::SLOT_CHANNELS`).
+    Sound(usize),
+    /// A real speaker (device channel index).
+    Real(usize),
+}
+
 #[derive(Debug, Clone)]
 pub enum Message {
     Navigate(Screen),
@@ -223,6 +241,19 @@ pub enum Message {
     SurroundTab(Layout),
     FollowDetected(bool),
     LayoutValue(LayoutField, f32),
+    SpeakerView(SpeakerView),
+    SpeakerSelect(Option<SpeakerPick>),
+    /// Dragging a speaker to (azimuth°, metres): shown, not yet saved.
+    SpeakerDrag(SpeakerPick, f32, f32),
+    /// Let go: save where it was dragged.
+    SpeakerDrop,
+    /// The selected speaker's height (degrees) / distance (metres).
+    SpeakerHeight(f32),
+    SpeakerDistance(f32),
+    /// The selected speaker back to its usual place.
+    SpeakerResetOne,
+    /// Every speaker of the current set back to its usual place.
+    SpeakerResetAll,
     ResetLayout,
     ResetAllLayouts,
     /// The Surround screen's global sliders back to their defaults.
@@ -380,6 +411,12 @@ pub struct App {
     /// Screens connected right now.
     pub detected: Vec<platform::DetectedScreen>,
     pub monitor_selected: Option<String>,
+    /// Speaker placement: which speakers the canvas shows (surround-speaker
+    /// mode has two sets), the selected one, and one being dragged (saved
+    /// when let go, so dragging doesn't rebuild the sound every move).
+    pub speaker_view: SpeakerView,
+    pub speaker_selected: Option<SpeakerPick>,
+    pub speaker_preview: Option<(SpeakerPick, renderers::SpeakerSpot)>,
     pub override_input: String,
     pub notice: Option<Notice>,
     /// The upmix setting was written but needs a sound-server restart.
@@ -472,6 +509,9 @@ impl App {
             window_status: platform::WindowStatus::ManualOnly,
             detected: Vec::new(),
             monitor_selected: None,
+            speaker_view: SpeakerView::Sound,
+            speaker_selected: None,
+            speaker_preview: None,
             override_input: String::new(),
             notice: None,
             restart_pending: false,
@@ -703,6 +743,68 @@ impl App {
                 .unwrap_or_else(|| LayoutParams::default_for(l)),
             None => self.settings.layout_params(l),
         }
+    }
+
+    /// Where a speaker on the placement canvas is now (being dragged,
+    /// placed by hand, or its usual place).
+    pub fn speaker_spot(&self, pick: SpeakerPick) -> renderers::SpeakerSpot {
+        use renderers::speakers::{nominal_position, positions, speaker_targets};
+        if let Some((p, s)) = self.speaker_preview
+            && p == pick
+        {
+            return s;
+        }
+        let usual = |pos: renderers::speakers::Position| renderers::SpeakerSpot {
+            azimuth_deg: pos.azimuth_deg,
+            elevation_deg: pos.elevation_deg,
+            distance_m: renderers::SpeakerSpot::DEFAULT_DISTANCE_M,
+        };
+        match pick {
+            SpeakerPick::Sound(slot) => {
+                let l = self.surround_layout();
+                let p = self.edit_layout_params(l);
+                if let Some(s) = p.spots.get(slot).copied().flatten() {
+                    return s;
+                }
+                // Real speakers render to standard spots; headphones and
+                // stereo speakers to where the sliders put them.
+                let pos = if self.settings.global.output_mode == OutputMode::SurroundSpeakers {
+                    speaker_targets(&p)[slot]
+                } else {
+                    positions(l, &p)[slot]
+                };
+                usual(pos)
+            }
+            SpeakerPick::Real(ch) => self.settings.global.speaker_spots[ch].unwrap_or_else(|| {
+                let c = layout_detect::Channel::ALL[ch];
+                let mut spot = usual(nominal_position(c));
+                if c == layout_detect::Channel::Lfe {
+                    // Only its distance matters; drawn beside the centre.
+                    spot.azimuth_deg = -15.0;
+                }
+                spot
+            }),
+        }
+    }
+
+    /// Place a speaker (`None` = back to its usual place) and save.
+    fn set_speaker_spot(&mut self, pick: SpeakerPick, spot: Option<renderers::SpeakerSpot>) {
+        let spot = spot.map(renderers::SpeakerSpot::clamped);
+        match pick {
+            SpeakerPick::Sound(slot) => {
+                let l = self.surround_layout();
+                let mut p = self.edit_layout_params(l);
+                p.spots[slot] = spot;
+                // Surround pairs that may arrive on side or back channels
+                // move together.
+                if let Some(twin) = renderers::speakers::twin_slot(l, slot) {
+                    p.spots[twin] = spot;
+                }
+                self.edit_layouts().insert(l.name().into(), p.clamped());
+            }
+            SpeakerPick::Real(ch) => self.settings.global.speaker_spots[ch] = spot,
+        }
+        self.changed();
     }
 
     fn edit_layouts(&mut self) -> &mut std::collections::BTreeMap<String, LayoutParams> {
@@ -1166,6 +1268,56 @@ impl App {
                 let mut p = self.edit_layout_params(l);
                 fields::layout_set(&mut p, f, v);
                 self.edit_layouts().insert(l.name().into(), p.clamped());
+                self.changed();
+            }
+            Message::SpeakerView(v) => {
+                self.speaker_view = v;
+                self.speaker_selected = None;
+                self.speaker_preview = None;
+            }
+            Message::SpeakerSelect(pick) => self.speaker_selected = pick,
+            Message::SpeakerDrag(pick, az, d) => {
+                let mut spot = self.speaker_spot(pick);
+                spot.azimuth_deg = az.round();
+                spot.distance_m = (d * 20.0).round() / 20.0;
+                self.speaker_selected = Some(pick);
+                self.speaker_preview = Some((pick, spot.clamped()));
+            }
+            Message::SpeakerDrop => {
+                if let Some((pick, spot)) = self.speaker_preview.take() {
+                    self.set_speaker_spot(pick, Some(spot));
+                }
+            }
+            Message::SpeakerHeight(el) => {
+                if let Some(pick) = self.speaker_selected {
+                    let mut spot = self.speaker_spot(pick);
+                    spot.elevation_deg = el.round();
+                    self.set_speaker_spot(pick, Some(spot));
+                }
+            }
+            Message::SpeakerDistance(d) => {
+                if let Some(pick) = self.speaker_selected {
+                    let mut spot = self.speaker_spot(pick);
+                    spot.distance_m = (d * 20.0).round() / 20.0;
+                    self.set_speaker_spot(pick, Some(spot));
+                }
+            }
+            Message::SpeakerResetOne => {
+                if let Some(pick) = self.speaker_selected {
+                    self.set_speaker_spot(pick, None);
+                }
+            }
+            Message::SpeakerResetAll => {
+                match self.speaker_view {
+                    SpeakerView::Sound => {
+                        let l = self.surround_layout();
+                        let mut p = self.edit_layout_params(l);
+                        p.spots = Default::default();
+                        self.edit_layouts().insert(l.name().into(), p);
+                    }
+                    SpeakerView::Real => self.settings.global.speaker_spots = [None; 12],
+                }
+                self.speaker_preview = None;
                 self.changed();
             }
             Message::ResetAllLayouts => {

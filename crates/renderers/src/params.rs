@@ -68,6 +68,63 @@ pub struct GlobalParams {
     pub speaker_level_db: [f32; 12],
     /// Real-speaker mode: per-channel delay (ms), device channel order.
     pub speaker_delay_ms: [f32; 12],
+    /// Real-speaker mode: where each real speaker stands (device channel
+    /// order; `None` = its standard spot). Panning uses these, and level
+    /// and delay are evened out from their distances.
+    pub speaker_spots: [Option<SpeakerSpot>; 12],
+}
+
+/// Where a speaker (real or virtual) is, around the listener. Azimuth
+/// positive = left (SOFA convention), 0 = straight ahead.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeakerSpot {
+    pub azimuth_deg: f32,
+    pub elevation_deg: f32,
+    pub distance_m: f32,
+}
+
+impl Default for SpeakerSpot {
+    fn default() -> Self {
+        Self {
+            azimuth_deg: 0.0,
+            elevation_deg: 0.0,
+            distance_m: SpeakerSpot::DEFAULT_DISTANCE_M,
+        }
+    }
+}
+
+impl SpeakerSpot {
+    /// The distance a speaker counts as when it hasn't been placed.
+    pub const DEFAULT_DISTANCE_M: f32 = 2.0;
+    pub const MIN_DISTANCE_M: f32 = 0.5;
+    pub const MAX_DISTANCE_M: f32 = 6.0;
+
+    pub fn clamped(self) -> Self {
+        let fix =
+            |v: f32, lo: f32, hi: f32, d: f32| if v.is_finite() { v.clamp(lo, hi) } else { d };
+        Self {
+            azimuth_deg: fix(
+                (self.azimuth_deg + 180.0).rem_euclid(360.0) - 180.0,
+                -180.0,
+                180.0,
+                0.0,
+            ),
+            elevation_deg: fix(self.elevation_deg, -30.0, 80.0, 0.0),
+            distance_m: fix(
+                self.distance_m,
+                Self::MIN_DISTANCE_M,
+                Self::MAX_DISTANCE_M,
+                Self::DEFAULT_DISTANCE_M,
+            ),
+        }
+    }
+
+    /// Level for a virtual speaker at this distance (1 at the default
+    /// distance; nearer is louder), kept within ±12 dB.
+    pub fn level(self) -> f32 {
+        (Self::DEFAULT_DISTANCE_M / self.distance_m.max(0.1)).clamp(0.25, 4.0)
+    }
 }
 
 impl Default for GlobalParams {
@@ -87,6 +144,7 @@ impl Default for GlobalParams {
             virtualize_missing: true,
             speaker_level_db: [0.0; 12],
             speaker_delay_ms: [0.0; 12],
+            speaker_spots: [None; 12],
         }
     }
 }
@@ -135,6 +193,9 @@ impl GlobalParams {
         for v in &mut self.speaker_delay_ms {
             *v = v.clamp(0.0, 50.0);
         }
+        for s in self.speaker_spots.iter_mut().flatten() {
+            *s = s.clamped();
+        }
         self
     }
 }
@@ -169,6 +230,9 @@ pub struct LayoutParams {
     pub height_elevation_deg: f32,
     pub height_level_db: f32,
     pub height_spread: f32,
+    /// Virtual speakers moved by hand (slot order, see
+    /// `speakers::SLOT_CHANNELS`; `None` = where the sliders put it).
+    pub spots: [Option<SpeakerSpot>; crate::speakers::SLOTS],
 }
 
 /// Identifies a slider for UI generation.
@@ -215,6 +279,7 @@ impl Default for LayoutParams {
             height_elevation_deg: 45.0,
             height_level_db: 0.0,
             height_spread: 0.5,
+            spots: [None; crate::speakers::SLOTS],
         }
     }
 }
@@ -343,6 +408,9 @@ impl LayoutParams {
         self.rear_spread = self.rear_spread.clamp(0.0, 1.0);
         self.back_center_width_deg = self.back_center_width_deg.clamp(0.0, 90.0);
         self.height_elevation_deg = self.height_elevation_deg.clamp(15.0, 75.0);
+        for s in self.spots.iter_mut().flatten() {
+            *s = s.clamped();
+        }
         self.height_level_db = self.height_level_db.clamp(-30.0, 12.0);
         self.height_spread = self.height_spread.clamp(0.0, 1.0);
         self
@@ -408,5 +476,33 @@ impl Placement {
                 elevation_deg: p.elevation_deg,
             },
         ]
+    }
+}
+
+#[cfg(test)]
+mod spot_tests {
+    use super::*;
+
+    #[test]
+    fn settings_without_speaker_spots_still_load() {
+        // Saved before speakers could be placed by hand.
+        let g: GlobalParams = serde_json::from_str(r#"{"room_mix":0.2}"#).expect("global");
+        assert!(g.speaker_spots.iter().all(Option::is_none));
+        let p: LayoutParams = serde_json::from_str(r#"{"front_angle_deg":35.0}"#).expect("layout");
+        assert!(p.spots.iter().all(Option::is_none));
+        // And placed ones round-trip, clamped on the way.
+        let mut p = LayoutParams::default();
+        p.spots[0] = Some(SpeakerSpot {
+            azimuth_deg: 400.0,
+            elevation_deg: 200.0,
+            distance_m: 0.01,
+        });
+        let p = p.clamped();
+        let s = p.spots[0].expect("kept");
+        assert_eq!((s.azimuth_deg, s.elevation_deg), (40.0, 80.0));
+        assert_eq!(s.distance_m, SpeakerSpot::MIN_DISTANCE_M);
+        let back: LayoutParams =
+            serde_json::from_str(&serde_json::to_string(&p).expect("json")).expect("parse");
+        assert_eq!(back, p);
     }
 }

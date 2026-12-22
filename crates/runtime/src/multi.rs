@@ -113,6 +113,9 @@ impl Default for Mix {
 /// Builds an engine for an app (runs on the worker thread).
 pub type EngineBuilder = Box<dyn FnOnce() -> Engine + Send>;
 
+// Commands go through a lock-free queue to the audio thread: unboxed, so
+// it never has to free memory.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     Add(Box<AppChannel>),
     Remove(AppKey),

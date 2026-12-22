@@ -5,8 +5,8 @@ use automode::{Category, Fallback};
 use eq::{BandType, DynamicDirection, PresetKind};
 use iced::widget::canvas::{self, Frame, Path, Stroke};
 use iced::widget::{
-    Column, button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable,
-    slider, space, text, text_input, toggler, tooltip,
+    Column, button, checkbox, column, container, pick_list, progress_bar, radio, row, rule,
+    scrollable, slider, space, text, text_input, toggler, tooltip,
 };
 use iced::{
     Alignment, Background, Border, Color, Element, Length, Point, Rectangle, Renderer, Theme, mouse,
@@ -18,7 +18,10 @@ use renderers::{LatencyMode, LayoutParams, OutputMode};
 
 use crate::fields::{self, GlobalField, Spec};
 use crate::platform::{Os, SPEAKER_LAYOUTS};
-use crate::{APP_NAME, App, AppIssue, DynField, FilePurpose, Message, NoticeKind, Screen};
+use crate::{
+    APP_NAME, App, AppIssue, DynField, FilePurpose, Message, NoticeKind, Screen, SpeakerPick,
+    SpeakerView,
+};
 
 const SIDEBAR_WIDTH: f32 = 190.0;
 const LABEL_WIDTH: f32 = 190.0;
@@ -678,10 +681,481 @@ fn surround(app: &App) -> Element<'_, Message> {
         title("Surround"),
         editing,
         section("Global", globals),
+        section("Speaker placement", speaker_placement(app, layout)),
         section("Layout sliders", per_layout),
     ]
     .spacing(18)
     .into()
+}
+
+/// Plain name of a channel ("Front left").
+fn channel_label(ch: layout_detect::Channel) -> &'static str {
+    use layout_detect::Channel as C;
+    match ch {
+        C::FrontLeft => "Front left",
+        C::FrontRight => "Front right",
+        C::FrontCenter => "Centre",
+        C::Lfe => "Subwoofer",
+        C::BackLeft => "Back left",
+        C::BackRight => "Back right",
+        C::SideLeft => "Side left",
+        C::SideRight => "Side right",
+        C::TopFrontLeft => "Top front left",
+        C::TopFrontRight => "Top front right",
+        C::TopBackLeft => "Top back left",
+        C::TopBackRight => "Top back right",
+    }
+}
+
+/// Speakers on the placement canvas, with where they are now.
+fn placement_items(app: &App, layout: Layout) -> Vec<SpeakerItem> {
+    use renderers::speakers::{SLOT_CHANNELS, used_slots};
+    match app.speaker_view {
+        SpeakerView::Sound => {
+            let params = app.edit_layout_params(layout);
+            used_slots(layout, &params)
+                .iter()
+                .enumerate()
+                .filter(|(_, u)| **u)
+                .map(|(slot, _)| {
+                    let pick = SpeakerPick::Sound(slot);
+                    SpeakerItem {
+                        pick,
+                        label: SLOT_CHANNELS[slot].short_name(),
+                        spot: app.speaker_spot(pick),
+                        moved: params.spots[slot].is_some(),
+                    }
+                })
+                .collect()
+        }
+        SpeakerView::Real => {
+            let set = presets::build::speaker_set(&app.settings.speaker_layout);
+            layout_detect::Channel::ALL
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| set.contains(**c))
+                .map(|(ch, c)| {
+                    let pick = SpeakerPick::Real(ch);
+                    SpeakerItem {
+                        pick,
+                        label: if *c == layout_detect::Channel::Lfe {
+                            "Sub"
+                        } else {
+                            c.short_name()
+                        },
+                        spot: app.speaker_spot(pick),
+                        moved: app.settings.global.speaker_spots[ch].is_some(),
+                    }
+                })
+                .collect()
+        }
+    }
+}
+
+/// The "Speaker placement" section: a top-down canvas to drag speakers
+/// around, and the selected speaker's height and distance.
+fn speaker_placement(app: &App, layout: Layout) -> Element<'_, Message> {
+    let mode = app.settings.global.output_mode;
+    let real_mode = mode == OutputMode::SurroundSpeakers;
+    let view = if real_mode {
+        app.speaker_view
+    } else {
+        SpeakerView::Sound
+    };
+    let mut col = column![].spacing(10);
+    if real_mode {
+        col = col.push(
+            row![
+                radio(
+                    "Where sound comes from",
+                    SpeakerView::Sound,
+                    Some(view),
+                    Message::SpeakerView
+                ),
+                radio(
+                    "Where your speakers are",
+                    SpeakerView::Real,
+                    Some(view),
+                    Message::SpeakerView
+                ),
+            ]
+            .spacing(20),
+        );
+    }
+    col = col.push(
+        text(match (view, real_mode) {
+            (SpeakerView::Real, _) => {
+                "Drag each speaker to where it really stands in your room. Sound is \
+                 panned so every channel still comes from its proper direction, and \
+                 nearer speakers are delayed and turned down so all of them arrive \
+                 together. (Your speakers, not part of profiles.)"
+            }
+            (SpeakerView::Sound, true) => {
+                "Drag a channel to move where it sounds from: it's panned between your \
+                 speakers to come from there. Nearer is louder."
+            }
+            (SpeakerView::Sound, false) => {
+                "These are the virtual speakers you hear for this layout. Drag one to \
+                 move where that channel sounds from; nearer is louder."
+            }
+        })
+        .size(13),
+    );
+    let items = placement_items(app, layout);
+    let selected = app
+        .speaker_selected
+        .filter(|s| items.iter().any(|i| i.pick == *s));
+    let field = canvas::Canvas::new(SpeakerField {
+        items: items.clone(),
+        selected,
+    })
+    .width(Length::Fill)
+    .height(Length::Fixed(380.0));
+    col = col.push(field);
+
+    if let Some(pick) = selected {
+        let spot = app.speaker_spot(pick);
+        let name = match pick {
+            SpeakerPick::Sound(slot) => channel_label(renderers::speakers::SLOT_CHANNELS[slot]),
+            SpeakerPick::Real(ch) => channel_label(layout_detect::Channel::ALL[ch]),
+        };
+        let side = if spot.azimuth_deg.abs() < 0.5 {
+            "straight ahead".to_owned()
+        } else if spot.azimuth_deg.abs() > 179.5 {
+            "straight behind".to_owned()
+        } else {
+            format!(
+                "{:.0}° to your {}",
+                spot.azimuth_deg.abs(),
+                if spot.azimuth_deg > 0.0 {
+                    "left"
+                } else {
+                    "right"
+                }
+            )
+        };
+        let height = if spot.elevation_deg.abs() < 0.5 {
+            String::new()
+        } else {
+            format!(
+                ", {:.0}° {}",
+                spot.elevation_deg.abs(),
+                if spot.elevation_deg > 0.0 {
+                    "up"
+                } else {
+                    "down"
+                }
+            )
+        };
+        // Real speakers: what evening out the distances does to this one.
+        let evened = match pick {
+            SpeakerPick::Real(_) => {
+                let far = items
+                    .iter()
+                    .map(|i| i.spot.distance_m)
+                    .fold(renderers::SpeakerSpot::MIN_DISTANCE_M, f32::max);
+                let delay = (far - spot.distance_m) / 343.0 * 1000.0;
+                let level = 20.0 * (spot.distance_m / far).log10();
+                if delay > 0.05 {
+                    format!(" · delayed {delay:.1} ms, {level:+.1} dB to match the farthest")
+                } else {
+                    " · the farthest: others are matched to it".to_owned()
+                }
+            }
+            SpeakerPick::Sound(_) => String::new(),
+        };
+        col = col.push(text(format!(
+            "{name}: {:.2} m away, {side}{height}{evened}",
+            spot.distance_m
+        )));
+        let height_spec = Spec {
+            label: "Height",
+            min: -30.0,
+            max: 80.0,
+            step: 1.0,
+            unit: "°",
+            scale: 1.0,
+            help: "How far above (or below) ear level this speaker is.",
+        };
+        let distance_spec = Spec {
+            label: "Distance",
+            min: renderers::SpeakerSpot::MIN_DISTANCE_M,
+            max: renderers::SpeakerSpot::MAX_DISTANCE_M,
+            step: 0.05,
+            unit: "m",
+            scale: 1.0,
+            help: "How far this speaker is from you.",
+        };
+        col = col.push(slider_row(
+            height_spec,
+            spot.elevation_deg,
+            Message::SpeakerHeight,
+        ));
+        col = col.push(slider_row(
+            distance_spec,
+            spot.distance_m,
+            Message::SpeakerDistance,
+        ));
+        let moved = items.iter().any(|i| i.pick == pick && i.moved);
+        col = col.push(
+            row![
+                button(text("Back to its usual place"))
+                    .style(button::secondary)
+                    .on_press_maybe(moved.then_some(Message::SpeakerResetOne)),
+            ]
+            .spacing(10),
+        );
+    } else {
+        col = col.push(text("Click a speaker to set its height and distance.").size(13));
+    }
+    let any_moved = items.iter().any(|i| i.moved);
+    col = col.push(
+        button(text(match view {
+            SpeakerView::Sound => "Put every speaker of this layout back",
+            SpeakerView::Real => "Put every speaker back to its standard spot",
+        }))
+        .style(button::secondary)
+        .on_press_maybe(any_moved.then_some(Message::SpeakerResetAll)),
+    );
+    col.into()
+}
+
+#[derive(Debug, Clone)]
+struct SpeakerItem {
+    pick: SpeakerPick,
+    label: &'static str,
+    spot: renderers::SpeakerSpot,
+    /// Placed by hand.
+    moved: bool,
+}
+
+/// Top-down view of the listener with each speaker as a dot to drag:
+/// direction all the way round, and distance.
+struct SpeakerField {
+    items: Vec<SpeakerItem>,
+    selected: Option<SpeakerPick>,
+}
+
+#[derive(Default)]
+struct SpeakerFieldState {
+    dragging: Option<SpeakerPick>,
+}
+
+impl SpeakerField {
+    /// Metres from the centre to the edge.
+    fn range_m(&self) -> f32 {
+        self.items
+            .iter()
+            .map(|i| i.spot.distance_m * 1.15)
+            .fold(3.0f32, f32::max)
+            .min(renderers::SpeakerSpot::MAX_DISTANCE_M * 1.05)
+    }
+
+    fn geometry(&self, size: iced::Size) -> (Point, f32) {
+        let c = Point::new(size.width / 2.0, size.height / 2.0);
+        let r = (size.width.min(size.height) / 2.0 - 24.0).max(10.0);
+        (c, r / self.range_m())
+    }
+
+    fn to_point(c: Point, scale: f32, s: renderers::SpeakerSpot) -> Point {
+        let rad = s.azimuth_deg.to_radians();
+        // Up = straight ahead; azimuth positive = to your left.
+        Point::new(
+            c.x - rad.sin() * s.distance_m * scale,
+            c.y - rad.cos() * s.distance_m * scale,
+        )
+    }
+
+    fn from_point(c: Point, scale: f32, p: Point) -> (f32, f32) {
+        let (dx, dy) = (p.x - c.x, p.y - c.y);
+        let az = (-dx).atan2(-dy).to_degrees();
+        (
+            az,
+            (dx.hypot(dy) / scale).clamp(
+                renderers::SpeakerSpot::MIN_DISTANCE_M,
+                renderers::SpeakerSpot::MAX_DISTANCE_M,
+            ),
+        )
+    }
+}
+
+impl canvas::Program<Message> for SpeakerField {
+    type State = SpeakerFieldState;
+
+    fn update(
+        &self,
+        state: &mut SpeakerFieldState,
+        event: &canvas::Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let canvas::Event::Mouse(ev) = event else {
+            return None;
+        };
+        let (c, scale) = self.geometry(bounds.size());
+        match ev {
+            mouse::Event::ButtonPressed(mouse::Button::Left) => {
+                let p = cursor.position_in(bounds)?;
+                let hit = self
+                    .items
+                    .iter()
+                    .map(|i| (i.pick, Self::to_point(c, scale, i.spot).distance(p)))
+                    .filter(|(_, d)| *d < 16.0)
+                    .min_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(pick, _)| pick);
+                state.dragging = hit;
+                Some(canvas::Action::publish(Message::SpeakerSelect(hit)).and_capture())
+            }
+            mouse::Event::CursorMoved { .. } => {
+                let pick = state.dragging?;
+                let p = cursor.position()?;
+                let (az, d) =
+                    Self::from_point(c, scale, Point::new(p.x - bounds.x, p.y - bounds.y));
+                Some(canvas::Action::publish(Message::SpeakerDrag(pick, az, d)).and_capture())
+            }
+            mouse::Event::ButtonReleased(mouse::Button::Left) => {
+                state.dragging.take()?;
+                Some(canvas::Action::publish(Message::SpeakerDrop).and_capture())
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        _state: &SpeakerFieldState,
+        renderer: &Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let palette = theme.extended_palette();
+        let (c, scale) = self.geometry(bounds.size());
+        let faint = palette.background.strong.color;
+        let text_color = palette.background.base.text;
+        let label = |frame: &mut Frame, content: String, at: Point, size: f32, color: Color| {
+            frame.fill_text(canvas::Text {
+                content,
+                position: at,
+                color,
+                size: iced::Pixels(size),
+                align_x: iced::widget::text::Alignment::Center,
+                align_y: iced::alignment::Vertical::Center,
+                ..canvas::Text::default()
+            });
+        };
+        // Distance rings every metre, and the usual 2 m circle.
+        let range = self.range_m();
+        let mut r = 1.0f32;
+        while r <= range + 1e-3 {
+            frame.stroke(
+                &Path::circle(c, r * scale),
+                Stroke::default().with_color(faint).with_width(1.0),
+            );
+            label(
+                &mut frame,
+                format!("{r:.0} m"),
+                Point::new(c.x + r * scale - 12.0, c.y - 8.0),
+                11.0,
+                faint,
+            );
+            r += 1.0;
+        }
+        frame.stroke(
+            &Path::line(
+                Point::new(c.x, c.y - range * scale),
+                Point::new(c.x, c.y + range * scale),
+            ),
+            Stroke::default().with_color(faint).with_width(1.0),
+        );
+        label(
+            &mut frame,
+            "Front".into(),
+            Point::new(c.x, c.y - range * scale - 12.0),
+            12.0,
+            faint,
+        );
+        // The listener (nose = straight ahead).
+        frame.fill(&Path::circle(c, 11.0), text_color);
+        frame.fill(
+            &Path::new(|b| {
+                b.move_to(Point::new(c.x - 5.0, c.y - 9.0));
+                b.line_to(Point::new(c.x, c.y - 17.0));
+                b.line_to(Point::new(c.x + 5.0, c.y - 9.0));
+                b.close();
+            }),
+            text_color,
+        );
+        for i in &self.items {
+            let p = Self::to_point(c, scale, i.spot);
+            let selected = self.selected == Some(i.pick);
+            let color = if i.moved {
+                palette.primary.strong.color
+            } else {
+                Color::from_rgb8(0x8a, 0xb4, 0xf8)
+            };
+            // A line to the listener, so the direction reads at a glance.
+            frame.stroke(
+                &Path::line(c, p),
+                Stroke::default()
+                    .with_color(Color { a: 0.25, ..color })
+                    .with_width(1.0),
+            );
+            let raised = i.spot.elevation_deg > 20.0;
+            let radius = if selected { 10.0 } else { 8.0 };
+            if raised {
+                // Height speakers: rings.
+                frame.stroke(
+                    &Path::circle(p, radius),
+                    Stroke::default().with_color(color).with_width(3.0),
+                );
+            } else {
+                frame.fill(&Path::circle(p, radius), color);
+            }
+            if selected {
+                frame.stroke(
+                    &Path::circle(p, radius + 4.0),
+                    Stroke::default().with_color(text_color).with_width(2.0),
+                );
+            }
+            // Name outside the dot, away from you.
+            let rad = i.spot.azimuth_deg.to_radians();
+            let (sx, sy) = (-rad.sin(), -rad.cos());
+            label(
+                &mut frame,
+                i.label.to_owned(),
+                Point::new(p.x + sx * 22.0, p.y + sy * 18.0),
+                12.0,
+                text_color,
+            );
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &SpeakerFieldState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.dragging.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        let Some(p) = cursor.position_in(bounds) else {
+            return mouse::Interaction::default();
+        };
+        let (c, scale) = self.geometry(bounds.size());
+        if self
+            .items
+            .iter()
+            .any(|i| Self::to_point(c, scale, i.spot).distance(p) < 16.0)
+        {
+            mouse::Interaction::Grab
+        } else {
+            mouse::Interaction::default()
+        }
+    }
 }
 
 // ---------------------------------------------------------------- mixer

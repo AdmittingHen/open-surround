@@ -50,7 +50,7 @@ enum Garbage {
 }
 
 enum Job {
-    Layout(Layout, LayoutParams),
+    Layout(Layout, Box<LayoutParams>),
     Hrtf(Arc<dyn HrtfSource>),
     Quit,
 }
@@ -230,7 +230,7 @@ impl Controller {
     pub fn set_layout(&mut self, layout: Layout, params: LayoutParams) -> Result<(), ControlError> {
         self.layout_params[renderers::engine::layout_index(layout)] = params.clamped();
         self.jobs
-            .send(Job::Layout(layout, params.clamped()))
+            .send(Job::Layout(layout, Box::new(params.clamped())))
             .map_err(|_| ControlError::Stopped)
     }
 
@@ -306,7 +306,7 @@ fn worker_thread(
         for j in std::iter::once(job).chain(jobs.try_iter()) {
             match j {
                 Job::Layout(l, p) => {
-                    params[renderers::engine::layout_index(l)] = p;
+                    params[renderers::engine::layout_index(l)] = *p;
                     if !layouts.contains(&l) {
                         layouts.push(l);
                     }

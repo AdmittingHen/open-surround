@@ -79,7 +79,7 @@ pub fn positions(layout: Layout, p: &LayoutParams) -> [Position; SLOTS] {
     let el = p.height_elevation_deg;
     let h_front = 30.0 + 30.0 * p.height_spread;
     let h_back = 180.0 - h_front;
-    [
+    let mut out = [
         pos(front, 0.0),
         pos(-front, 0.0),
         pos(0.0, 0.0),
@@ -91,7 +91,86 @@ pub fn positions(layout: Layout, p: &LayoutParams) -> [Position; SLOTS] {
         pos(-h_front, el),
         pos(h_back, el),
         pos(-h_back, el),
-    ]
+    ];
+    // Speakers moved by hand.
+    for (o, s) in out.iter_mut().zip(&p.spots) {
+        if let Some(s) = s {
+            *o = pos(s.azimuth_deg, s.elevation_deg);
+        }
+    }
+    out
+}
+
+/// Which virtual speakers a layout uses (for showing them to move).
+/// Upmixed stereo/3.0 uses the fronts, centre and the side pair (plus the
+/// front heights when height synthesis is on); real layouts use their own
+/// channels (for beds whose surrounds may arrive on side or back channels,
+/// the side pair stands for both: see [`twin_slot`]).
+pub fn used_slots(layout: Layout, p: &LayoutParams) -> [bool; SLOTS] {
+    let mut used = [false; SLOTS];
+    match layout {
+        Layout::Stereo | Layout::Stereo21 | Layout::Surround30 => {
+            for s in [FL, FR, FC, SL, SR] {
+                used[s] = true;
+            }
+            if p.height_synthesis > 0.0 {
+                used[TFL] = true;
+                used[TFR] = true;
+            }
+        }
+        _ => {
+            let set = layout.channel_sets()[0];
+            for (u, ch) in used.iter_mut().zip(SLOT_CHANNELS) {
+                *u = set.contains(ch);
+            }
+            if twin_slot(layout, SL).is_some() {
+                // Show the side pair (their twins move with them).
+                used[SL] = true;
+                used[SR] = true;
+                used[BL] = false;
+                used[BR] = false;
+            }
+        }
+    }
+    used
+}
+
+/// For beds whose surround pair may arrive on side or back channels (both
+/// rendered at one spot): the other slot of the pair, which moves with it.
+pub fn twin_slot(layout: Layout, slot: usize) -> Option<usize> {
+    let bed = matches!(
+        layout,
+        Layout::Quad40
+            | Layout::Surround50
+            | Layout::Surround51
+            | Layout::Atmos512
+            | Layout::Atmos514
+    );
+    match (bed, slot) {
+        (true, SL) => Some(BL),
+        (true, BL) => Some(SL),
+        (true, SR) => Some(BR),
+        (true, BR) => Some(SR),
+        _ => None,
+    }
+}
+
+/// Level of each virtual speaker from its distance (1 unless moved nearer
+/// or farther by hand).
+pub fn levels(p: &LayoutParams) -> [f32; SLOTS] {
+    p.spots.map(|s| s.map_or(1.0, |s| s.clamped().level()))
+}
+
+/// Where each slot should sound from on real speakers: its standard spot,
+/// unless moved by hand.
+pub fn speaker_targets(p: &LayoutParams) -> [Position; SLOTS] {
+    let mut out = SLOT_CHANNELS.map(nominal_position);
+    for (o, s) in out.iter_mut().zip(&p.spots) {
+        if let Some(s) = s {
+            *o = pos(s.azimuth_deg, s.elevation_deg);
+        }
+    }
+    out
 }
 
 /// Nominal positions of a real speaker system's channels (for panning
@@ -115,6 +194,45 @@ pub fn nominal_position(ch: Channel) -> Position {
 #[inline]
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::*;
+    use crate::params::SpeakerSpot;
+
+    #[test]
+    fn moved_speakers_keep_their_new_spot_and_level() {
+        let mut p = LayoutParams::default_for(Layout::Surround71);
+        p.spots[SL] = Some(SpeakerSpot {
+            azimuth_deg: 70.0,
+            elevation_deg: 10.0,
+            distance_m: 1.0,
+        });
+        let ps = positions(Layout::Surround71, &p);
+        assert_eq!(ps[SL], pos(70.0, 10.0));
+        assert_eq!(ps[SR], pos(-90.0, 0.0), "others stay on the sliders");
+        let lv = levels(&p);
+        assert!((lv[SL] - 2.0).abs() < 1e-6 && lv[SR] == 1.0);
+        let t = speaker_targets(&p);
+        assert_eq!(t[SL], pos(70.0, 10.0));
+        assert_eq!(t[FL], nominal_position(Channel::FrontLeft));
+    }
+
+    #[test]
+    fn each_layout_shows_the_speakers_it_uses() {
+        let p = LayoutParams::default_for(Layout::Stereo);
+        let u = used_slots(Layout::Stereo, &p);
+        assert!(u[FL] && u[FR] && u[FC] && u[SL] && u[SR] && u[TFL] && !u[BL]);
+        let p = LayoutParams::default_for(Layout::Surround51);
+        let u = used_slots(Layout::Surround51, &p);
+        assert!(u[FL] && u[FC] && u[SL] && u[SR] && !u[BL] && !u[BR] && !u[TFL]);
+        assert_eq!(twin_slot(Layout::Surround51, SL), Some(BL));
+        let p = LayoutParams::default_for(Layout::Atmos714);
+        let u = used_slots(Layout::Atmos714, &p);
+        assert!(u.iter().all(|x| *x), "7.1.4 uses every slot");
+        assert_eq!(twin_slot(Layout::Surround71, SL), None);
+    }
 }
 
 #[cfg(test)]

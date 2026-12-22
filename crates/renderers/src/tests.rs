@@ -728,3 +728,56 @@ fn stereo_through_headphones_has_no_harsh_peaks() {
     }
     eprintln!("largest lift {:+.1} dB at {:.0} Hz", worst.0, worst.1);
 }
+
+#[test]
+fn moving_a_virtual_speaker_moves_its_sound() {
+    // Stereo input, left channel only: the front-left virtual speaker.
+    let frames = 48_000 * 2;
+    let l = noise(frames, 21, 0.2);
+    let r = noise(frames, 22, 0.2);
+    let input = |left_only: bool| {
+        let mut x = vec![0.0; frames * DEVICE_CHANNELS];
+        for f in 0..frames {
+            x[f * DEVICE_CHANNELS] = l[f];
+            // A little right so it isn't mono, much quieter.
+            x[f * DEVICE_CHANNELS + 1] = if left_only { r[f] * 0.05 } else { r[f] };
+        }
+        x
+    };
+    let ild = |params: Option<LayoutParams>| {
+        let mut e = engine(dry());
+        if let Some(p) = params {
+            e.set_layout_params(Layout::Stereo, p);
+        }
+        let (out, _) = run(&mut e, &input(true));
+        let half = out.len() / 2;
+        let (le, re) = (
+            energy(&channel(&out[half..], 2, 0)),
+            energy(&channel(&out[half..], 2, 1)),
+        );
+        (10.0 * (le / re).log10(), le)
+    };
+    let (at_30, level_30) = ild(None);
+    let mut p = LayoutParams::default_for(Layout::Stereo);
+    p.spots[crate::speakers::FL] = Some(crate::SpeakerSpot {
+        azimuth_deg: 90.0,
+        elevation_deg: 0.0,
+        distance_m: crate::SpeakerSpot::DEFAULT_DISTANCE_M,
+    });
+    let (at_90, _) = ild(Some(p));
+    // Fully to the side: a much bigger difference between the ears.
+    assert!(
+        at_90 > at_30 + 3.0,
+        "30°: {at_30:.1} dB, 90°: {at_90:.1} dB"
+    );
+    // Nearer is louder: half the distance, about +6 dB.
+    let mut near = LayoutParams::default_for(Layout::Stereo);
+    near.spots[crate::speakers::FL] = Some(crate::SpeakerSpot {
+        azimuth_deg: 30.0,
+        elevation_deg: 0.0,
+        distance_m: 1.0,
+    });
+    let (_, level_near) = ild(Some(near));
+    let db = 10.0 * (level_near / level_30).log10();
+    assert!((db - 6.0).abs() < 1.5, "nearer by half: {db:+.1} dB");
+}

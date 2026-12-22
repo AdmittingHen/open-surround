@@ -16,6 +16,7 @@ pub mod xtc;
 pub use engine::{EarFilters, Engine, EngineConfig, EqSettings, FilterBuilder, LayoutFilters};
 pub use params::{
     Bypass, GlobalParams, LatencyMode, LayoutField, LayoutParams, OutputMode, Placement,
+    SpeakerSpot,
 };
 
 #[cfg(test)]
