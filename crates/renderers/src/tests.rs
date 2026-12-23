@@ -993,7 +993,9 @@ fn treble_windows(x: &[f32]) -> Vec<f32> {
         .iter()
         .map(|&s| hp.iter_mut().fold(s, |v, b| b.tick(v)))
         .collect();
-    y.chunks_exact(96)
+    y.as_chunks::<96>()
+        .0
+        .iter()
         .map(|w| {
             10.0 * (w.iter().map(|s| s * s).sum::<f32>() / 96.0)
                 .max(1e-20)
