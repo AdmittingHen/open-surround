@@ -628,7 +628,11 @@ fn switching_between_mono_and_surround_does_not_click() {
         let (out, det) = run(&mut e, &tone(n, i * n, was, stereo));
         was = stereo;
         assert_eq!(det.mono, !stereo);
-        bends.push(max_bend(&channel(&out, 2, 0)));
+        let ch = channel(&out, 2, 0);
+        // The very start is the tone switching on from silence (a kink in
+        // the input itself), not a switch between paths.
+        let from = if i == 0 { 480 } else { 0 };
+        bends.push(max_bend(&ch[from..]));
     }
     // A 220 Hz tone at 0.3 bends by ~0.0006 per sample; a jump between the
     // two paths would bend by about the signal itself.
@@ -780,4 +784,134 @@ fn moving_a_virtual_speaker_moves_its_sound() {
     let (_, level_near) = ild(Some(near));
     let db = 10.0 * (level_near / level_30).log10();
     assert!((db - 6.0).abs() < 1.5, "nearer by half: {db:+.1} dB");
+}
+
+/// Stereo input from two per-frame functions (front left/right only).
+fn stereo_input(frames: usize, mut f: impl FnMut(usize) -> (f32, f32)) -> Vec<f32> {
+    let mut input = vec![0.0; frames * DEVICE_CHANNELS];
+    for i in 0..frames {
+        let (l, r) = f(i);
+        input[i * DEVICE_CHANNELS] = l;
+        input[i * DEVICE_CHANNELS + 1] = r;
+    }
+    input
+}
+
+#[test]
+fn steady_tones_stay_steady() {
+    // A steady tone must come out as the same steady tone: anything else
+    // (gains that wobble with the signal) is heard as a vibrating sound.
+    // Whole periods at 48 kHz, so projecting onto sin/cos is exact.
+    for hz in [250.0f64, 1000.0, 3000.0] {
+        for (name, r_gain, r_phase) in [
+            ("panned", 0.5f64, 0.0f64),
+            ("quarter turn apart", 1.0, std::f64::consts::FRAC_PI_2),
+            ("partly related", 0.8, 0.6),
+        ] {
+            let frames = 48_000 * 4;
+            let w = std::f64::consts::TAU * hz / f64::from(SR);
+            let input = stereo_input(frames, |i| {
+                let t = w * i as f64;
+                (
+                    (0.2 * t.sin()) as f32,
+                    (0.2 * r_gain * (t + r_phase).sin()) as f32,
+                )
+            });
+            let mut e = engine(dry());
+            let (out, det) = run(&mut e, &input);
+            assert!(!det.mono);
+            for ear in 0..2 {
+                let x: Vec<f64> = channel(&out, 2, ear)[48_000 * 2..48_000 * 4]
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect();
+                let n = x.len() as f64;
+                let (mut s, mut c) = (0.0, 0.0);
+                for (i, v) in x.iter().enumerate() {
+                    let t = w * (i + 48_000 * 2) as f64;
+                    s += v * t.sin();
+                    c += v * t.cos();
+                }
+                let (s, c) = (2.0 * s / n, 2.0 * c / n);
+                let mut resid = 0.0;
+                for (i, v) in x.iter().enumerate() {
+                    let t = w * (i + 48_000 * 2) as f64;
+                    resid += (v - s * t.sin() - c * t.cos()).powi(2);
+                }
+                let tone = (s * s + c * c) / 2.0 * n;
+                let db = 10.0 * (resid / tone).log10();
+                assert!(
+                    db < -60.0,
+                    "{hz} Hz {name}, ear {ear}: {db:.1} dB of wobble or distortion"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn panned_sound_is_not_comb_filtered() {
+    // One sound hard left over a faint unrelated right channel. A matrix
+    // upmix copies it into the centre, the right and the rears at
+    // different delays, and those copies comb-filter at the ears (deep
+    // notches every few tens of Hz: hollow, phasey). Measure the fine
+    // ripple of the left ear's response to the source.
+    let frames = 48_000 * 10;
+    let src = noise(frames, 21, 0.2);
+    let bed = noise(frames, 22, 0.006);
+    let input = stereo_input(frames, |i| (src[i], bed[i]));
+    let mut e = engine(dry());
+    let (out, _) = run(&mut e, &input);
+    let n = 8192;
+    let fft = realfft::RealFftPlanner::<f32>::new().plan_fft_forward(n);
+    let win: Vec<f32> = (0..n)
+        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / n as f32).cos())
+        .collect();
+    let ear = channel(&out, 2, 0);
+    let mut sxx = vec![0.0f32; n / 2 + 1];
+    let mut sxy = vec![dsp_core::Complex32::new(0.0, 0.0); n / 2 + 1];
+    let skip = 48_000 * 2;
+    let mut k = skip;
+    while k + n <= frames {
+        let spec = |x: &[f32]| {
+            let mut buf: Vec<f32> = x.iter().zip(&win).map(|(a, w)| a * w).collect();
+            let mut o = fft.make_output_vec();
+            fft.process(&mut buf, &mut o).expect("fft");
+            o
+        };
+        let (a, b) = (spec(&src[k..k + n]), spec(&ear[k..k + n]));
+        for i in 0..sxx.len() {
+            sxx[i] += a[i].norm_sqr();
+            sxy[i] += a[i].conj() * b[i];
+        }
+        k += n / 2;
+    }
+    let hz = |i: usize| i as f32 * SR / n as f32;
+    let h: Vec<f32> = (0..sxx.len())
+        .map(|i| 20.0 * (sxy[i].norm() / sxx[i].max(1e-20)).max(1e-9).log10())
+        .collect();
+    let band: Vec<usize> = (0..h.len())
+        .filter(|&i| hz(i) > 150.0 && hz(i) < 8000.0)
+        .collect();
+    // Deviation from a third-octave average around each bin.
+    let dev: Vec<f32> = band
+        .iter()
+        .map(|&i| {
+            let (lo, hi) = (hz(i) / 2f32.powf(1.0 / 6.0), hz(i) * 2f32.powf(1.0 / 6.0));
+            let near: Vec<f32> = band
+                .iter()
+                .filter(|&&j| hz(j) >= lo && hz(j) < hi)
+                .map(|&j| h[j])
+                .collect();
+            h[i] - near.iter().sum::<f32>() / near.len() as f32
+        })
+        .collect();
+    let rms = (dev.iter().map(|d| d * d).sum::<f32>() / dev.len() as f32).sqrt();
+    let deepest = dev.iter().copied().fold(0.0f32, f32::min);
+    eprintln!("ripple {rms:.2} dB, deepest {deepest:+.1} dB");
+    assert!(
+        rms < 1.5 && deepest > -6.0,
+        "comb filtering: {rms:.2} dB ripple, notches to {deepest:+.1} dB \
+         (the old matrix upmix gave about 4 dB and -29 dB)"
+    );
 }

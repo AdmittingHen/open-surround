@@ -9,6 +9,7 @@ use layout_detect::{Channel, Layout};
 
 use crate::params::{GlobalParams, LayoutParams};
 use crate::speakers::{BL, BR, FC, FL, FR, SL, SLOTS, SR, TBL, TBR, TFL, TFR};
+use crate::split::{DirectAmbient, Split};
 
 /// High-pass corner for synthesized height content.
 const HEIGHT_HPF_HZ: f32 = 1500.0;
@@ -21,7 +22,10 @@ pub struct Interpreter {
     rear_delay: [DelayLine; 2],
     rear_decorr: [Decorrelator; 2],
     height_decorr: [Decorrelator; 2],
-    height_hpf: Biquad,
+    height_hpf: [Biquad; 2],
+    /// Direct / ambient split of the front pair: only the ambience is
+    /// sent to the rears and heights, so panned sounds aren't copied.
+    split: DirectAmbient,
     lfe_lpf: [Biquad; 2],
     lfe_crossover_hz: f32,
 }
@@ -41,12 +45,13 @@ impl Interpreter {
                 Decorrelator::new(sample_rate, 3),
                 Decorrelator::new(sample_rate, 4),
             ],
-            height_hpf: Biquad::design(
+            height_hpf: [Biquad::design(
                 FilterKind::HighPass,
                 HEIGHT_HPF_HZ,
                 BUTTERWORTH_Q,
                 sample_rate,
-            ),
+            ); 2],
+            split: DirectAmbient::new(sample_rate),
             lfe_lpf: [lp, lp],
             lfe_crossover_hz: 120.0,
         }
@@ -56,7 +61,8 @@ impl Interpreter {
         self.rear_delay.iter_mut().for_each(DelayLine::reset);
         self.rear_decorr.iter_mut().for_each(Decorrelator::reset);
         self.height_decorr.iter_mut().for_each(Decorrelator::reset);
-        self.height_hpf.reset();
+        self.height_hpf.iter_mut().for_each(Biquad::reset);
+        self.split.reset();
         self.lfe_lpf.iter_mut().for_each(Biquad::reset);
     }
 
@@ -111,12 +117,22 @@ impl Interpreter {
                 let w = p.stereo_width;
                 let a = p.ambience_to_rear;
                 for i in 0..frames {
-                    let m = 0.5 * (l[i] + r[i]);
-                    let s = 0.5 * (l[i] - r[i]);
-                    feeds[FL][i] = (1.0 - c) * m + w * s;
-                    feeds[FR][i] = (1.0 - c) * m - w * s;
-                    feeds[FC][i] = c * m * std::f32::consts::SQRT_2 * center_gain;
-                    self.ambience(i, s, a, synth_gain, feeds);
+                    let sp = self
+                        .split
+                        .tick(l[i], r[i], a * std::f32::consts::FRAC_1_SQRT_2);
+                    // Centre extraction blends from the plain pair to the
+                    // direct sound re-placed across L/C/R, where each sound
+                    // plays from at most two speakers (fewer copies at the
+                    // ears, no comb filtering). Width acts on the direct
+                    // left/right only.
+                    let fl = (1.0 - c) * sp.left_direct + c * sp.front[0];
+                    let fr = (1.0 - c) * sp.right_direct + c * sp.front[2];
+                    let m = 0.5 * (fl + fr);
+                    let s = 0.5 * (fl - fr);
+                    feeds[FL][i] = m + w * s + sp.left_rest;
+                    feeds[FR][i] = m - w * s + sp.right_rest;
+                    feeds[FC][i] = c * sp.front[1] * center_gain;
+                    self.ambience(i, &sp, a, synth_gain, feeds);
                 }
             }
             Layout::Surround30 => {
@@ -125,12 +141,15 @@ impl Interpreter {
                     ch(Channel::FrontRight),
                     ch(Channel::FrontCenter),
                 );
+                let a = p.ambience_to_rear;
                 for i in 0..frames {
-                    feeds[FL][i] = l[i];
-                    feeds[FR][i] = r[i];
+                    let sp = self
+                        .split
+                        .tick(l[i], r[i], a * std::f32::consts::FRAC_1_SQRT_2);
+                    feeds[FL][i] = sp.left_direct + sp.left_rest;
+                    feeds[FR][i] = sp.right_direct + sp.right_rest;
                     feeds[FC][i] = cc[i] * center_gain;
-                    let s = 0.5 * (l[i] - r[i]);
-                    self.ambience(i, s, p.ambience_to_rear, synth_gain, feeds);
+                    self.ambience(i, &sp, a, synth_gain, feeds);
                 }
             }
             _ => {
@@ -146,37 +165,51 @@ impl Interpreter {
                     }
                 }
                 // Height synthesis for beds without real heights.
+                // Only the ambience of each side goes up, so sounds the mix
+                // placed somewhere aren't copied overhead.
                 if !layout.has_height() && synth_gain > 0.0 {
+                    let has_back = feeds[BL][..frames].iter().any(|&x| x != 0.0)
+                        || feeds[BR][..frames].iter().any(|&x| x != 0.0);
                     for i in 0..frames {
-                        let s = 0.5 * (feeds[FL][i] - feeds[FR][i])
-                            + 0.25 * (feeds[SL][i] - feeds[SR][i] + feeds[BL][i] - feeds[BR][i]);
-                        let h = self.height_hpf.tick(s) * synth_gain;
-                        feeds[TFL][i] += self.height_decorr[0].tick(h);
-                        feeds[TFR][i] -= self.height_decorr[1].tick(h);
+                        let back = if has_back { 0.5 } else { 0.0 };
+                        let l = feeds[FL][i] + 0.5 * feeds[SL][i] + back * feeds[BL][i];
+                        let r = feeds[FR][i] + 0.5 * feeds[SR][i] + back * feeds[BR][i];
+                        let sp = self.split.tick(l, r, 0.0);
+                        self.height(i, &sp, synth_gain, feeds);
                     }
                 }
             }
         }
     }
 
-    /// Synthesized rear ambience and height from the side (L−R) signal.
+    /// Rear ambience and height from the ambient part of the front pair.
     #[inline]
     fn ambience(
         &mut self,
         i: usize,
-        s: f32,
+        sp: &Split,
         rear: f32,
         height: f32,
         feeds: &mut [Vec<f32>; SLOTS],
     ) {
-        let dl = self.rear_delay[0].tick(s);
-        let dr = self.rear_delay[1].tick(s);
+        // Same rear level as the old side-signal feed for wide content
+        // (side = half of left − right carried half the power).
+        let rear = rear * std::f32::consts::FRAC_1_SQRT_2;
+        let dl = self.rear_delay[0].tick(sp.left_ambient);
+        let dr = self.rear_delay[1].tick(sp.right_ambient);
         feeds[SL][i] = rear * self.rear_decorr[0].tick(dl);
-        feeds[SR][i] = -rear * self.rear_decorr[1].tick(dr);
+        feeds[SR][i] = rear * self.rear_decorr[1].tick(dr);
+        self.height(i, sp, height, feeds);
+    }
+
+    /// High-passed, decorrelated ambience overhead.
+    #[inline]
+    fn height(&mut self, i: usize, sp: &Split, height: f32, feeds: &mut [Vec<f32>; SLOTS]) {
         if height > 0.0 {
-            let h = self.height_hpf.tick(s) * height;
-            feeds[TFL][i] = self.height_decorr[0].tick(h);
-            feeds[TFR][i] = -self.height_decorr[1].tick(h);
+            let hl = self.height_hpf[0].tick(sp.left_ambient) * height;
+            let hr = self.height_hpf[1].tick(sp.right_ambient) * height;
+            feeds[TFL][i] += self.height_decorr[0].tick(hl);
+            feeds[TFR][i] += self.height_decorr[1].tick(hr);
         }
     }
 }

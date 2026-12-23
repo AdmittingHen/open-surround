@@ -232,7 +232,7 @@ pub fn layout_spec(f: LayoutField) -> Spec {
             0.01,
             "%",
             100.0,
-            "Pull shared (centre) sound into a virtual centre speaker",
+            "Place sounds across left, centre and right speakers",
         ),
         AmbienceToRear => spec(
             "Ambience to rear",
@@ -544,7 +544,7 @@ pub fn directions(label: &str) -> Option<(&'static str, &'static str)> {
         // Per layout
         "Center extraction" => (
             "Voices and centred sounds stay spread across left and right, as in the original stereo.",
-            "Voices and centred sounds move into a virtual centre speaker: clearer, more focused dialogue.",
+            "Each sound is placed across left, centre and right, playing from at most two speakers: clearer dialogue and the cleanest sound (in between mixes both, which can sound slightly hollow).",
         ),
         "Ambience to rear" => (
             "Everything stays in front of you.",

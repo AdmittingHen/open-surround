@@ -261,7 +261,7 @@ pub enum LayoutField {
 impl Default for LayoutParams {
     fn default() -> Self {
         Self {
-            center_extraction: 0.5,
+            center_extraction: 1.0,
             ambience_to_rear: 0.4,
             stereo_width: 1.0,
             rear_delay_ms: 12.0,

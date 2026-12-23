@@ -32,6 +32,21 @@ fn main() {
     if case.contains("quiet") {
         amp = 0.05;
     }
+    // Stereo upmix knobs, for comparing what each adds.
+    if let Some(lp) = s.layouts.get_mut("2.0") {
+        if case.contains("noamb") {
+            lp.ambience_to_rear = 0.0;
+        }
+        if case.contains("fullcen") {
+            lp.center_extraction = 1.0;
+        }
+        if case.contains("nocen") {
+            lp.center_extraction = 0.0;
+        }
+        if case.contains("noheight") {
+            lp.height_synthesis = 0.0;
+        }
+    }
     let (mut e, _) = build_engine(&s, rate);
     e.set_eq(eq_settings(&s, dynamic));
     let b = e.block_frames();
@@ -62,14 +77,43 @@ fn main() {
         b[6] = w * 0.115926;
         out * 0.25
     };
+    // "tone<Hz>" plays a steady tone instead of noise.
+    let tone: Option<f32> = case
+        .split('_')
+        .find_map(|w| w.strip_prefix("tone"))
+        .and_then(|v| v.parse().ok());
+    let mut n = 0usize;
+    // "pan<-1..1>": one source panned (-1 left, 0 centre, 1 right).
+    let panned: Option<f32> = case
+        .split('_')
+        .find_map(|w| w.strip_prefix("pan"))
+        .and_then(|v| v.parse().ok());
     let mut fin = std::fs::File::create(format!("{dir}/{case}_in.raw")).unwrap();
     let mut fout = std::fs::File::create(format!("{dir}/{case}_out.raw")).unwrap();
     let mut input = vec![0.0f32; b * 12];
     let mut out = vec![0.0f32; b * ch];
     for _ in 0..blocks {
         for f in 0..b {
-            let l = pinkify(0, rnd());
-            let r = if centre { l } else { pinkify(1, rnd()) };
+            let (l, r) = if let Some(f) = tone {
+                // A steady tone, right channel a quarter turn later.
+                // Phase kept in f64 and wrapped: f32 time loses precision.
+                let t = std::f64::consts::TAU * f64::from(f) * (n % rate as usize) as f64
+                    / f64::from(rate);
+                n += 1;
+                (amp * t.sin() as f32, amp * t.cos() as f32)
+            } else if let Some(pan) = panned {
+                // One source panned (constant power) plus a faint
+                // independent bed (-30 dB) so it isn't taken for mono.
+                let src = pinkify(0, rnd());
+                let a = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+                (
+                    src * a.cos() + 0.03 * pinkify(1, rnd()),
+                    src * a.sin() + 0.03 * rnd(),
+                )
+            } else {
+                let l = pinkify(0, rnd());
+                (l, if centre { l } else { pinkify(1, rnd()) })
+            };
             input[f * 12] = l;
             input[f * 12 + 1] = r;
             fin.write_all(&l.to_le_bytes()).unwrap();

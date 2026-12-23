@@ -11,6 +11,7 @@ pub mod params;
 pub mod room;
 pub mod speaker_out;
 pub mod speakers;
+pub mod split;
 pub mod xtc;
 
 pub use engine::{EarFilters, Engine, EngineConfig, EqSettings, FilterBuilder, LayoutFilters};
