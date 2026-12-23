@@ -149,7 +149,7 @@ impl DirectAmbient {
             }
             out.left_direct += g[DL] * x;
             out.right_direct += g[DR] * y;
-            for (o, pair) in out.front.iter_mut().zip(g[FRONT..].chunks_exact(2)) {
+            for (o, pair) in out.front.iter_mut().zip(g[FRONT..].as_chunks::<2>().0) {
                 *o += pair[0] * x + pair[1] * y;
             }
             out.left_ambient += g[AL] * x;
