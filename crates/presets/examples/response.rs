@@ -51,8 +51,18 @@ fn main() {
     e.set_eq(eq_settings(&s, dynamic));
     let b = e.block_frames();
     let ch = e.output_channels();
+    // RESP_INPUT=<file>: play a stereo f32 (48 kHz) raw file instead.
+    let file: Option<Vec<f32>> = std::env::var("RESP_INPUT").ok().map(|p| {
+        std::fs::read(p)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    });
     let secs = 20;
-    let blocks = secs * rate as usize / b;
+    let blocks = file
+        .as_ref()
+        .map_or(secs * rate as usize / b, |v| v.len() / 2 / b);
     let mut seed = 7u32;
     let mut rnd = || {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -94,7 +104,10 @@ fn main() {
     let mut out = vec![0.0f32; b * ch];
     for _ in 0..blocks {
         for f in 0..b {
-            let (l, r) = if let Some(f) = tone {
+            let (l, r) = if let Some(v) = &file {
+                n += 1;
+                (v[2 * (n - 1)], v[2 * (n - 1) + 1])
+            } else if let Some(f) = tone {
                 // A steady tone, right channel a quarter turn later.
                 // Phase kept in f64 and wrapped: f32 time loses precision.
                 let t = std::f64::consts::TAU * f64::from(f) * (n % rate as usize) as f64

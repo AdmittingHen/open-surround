@@ -915,3 +915,134 @@ fn panned_sound_is_not_comb_filtered() {
          (the old matrix upmix gave about 4 dB and -29 dB)"
     );
 }
+
+/// Speech-like stereo: a pitched pulse train through moving formants,
+/// in syllables with pauses, low-passed at 5 kHz, plus decaying,
+/// unrelated "reverb" on each side. Peaks reach `peak`.
+fn speech(frames: usize, peak: f32) -> Vec<f32> {
+    use dsp_core::biquad::{BUTTERWORTH_Q, Biquad, FilterKind};
+    let lp = Biquad::design(FilterKind::LowPass, 5000.0, BUTTERWORTH_Q, SR);
+    let mut lps = [[lp; 4]; 2];
+    let formants = [
+        [700.0, 1200.0],
+        [300.0, 2300.0],
+        [500.0, 900.0],
+        [400.0, 1700.0],
+    ];
+    let mut res = [Biquad::default(); 2];
+    let mut tilt = 0.0f32;
+    let mut phase = 0.0f32;
+    let mut seed = 99u32;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 9) as f32 / (1u32 << 23) as f32 - 0.5
+    };
+    let (mut tail_l, mut tail_r) = (0.0f32, 0.0f32);
+    let mut out = Vec::with_capacity(frames * 2);
+    let syllable = 9600; // 0.2 s
+    for i in 0..frames {
+        if i % 3840 == 0 {
+            let f = formants[(i / 3840) % 4];
+            for (r, hz) in res.iter_mut().zip(f) {
+                // Swap only coefficients: the input is low-passed anyway.
+                r.coeffs = Biquad::design(FilterKind::BandPass, hz, 6.0, SR).coeffs;
+            }
+        }
+        let t = i as f32 / SR;
+        let f0 = 140.0 + 30.0 * (std::f32::consts::TAU * 0.3 * t).sin();
+        phase += f0 / SR;
+        let pulse = if phase >= 1.0 {
+            phase -= 1.0;
+            1.0
+        } else {
+            0.0
+        };
+        tilt = 0.97 * tilt + pulse;
+        // Three syllables, then a pause as long as two.
+        let k = i % (syllable * 5);
+        let env = if k < syllable * 3 {
+            let x = (k % syllable) as f32 / syllable as f32;
+            (std::f32::consts::PI * x).sin().powf(0.7)
+        } else {
+            0.0
+        };
+        let v = (res[0].tick(tilt) + 0.5 * res[1].tick(tilt)) * env;
+        tail_l = 0.9995 * tail_l + 0.004 * v.abs() * rnd();
+        tail_r = 0.9995 * tail_r + 0.004 * v.abs() * rnd();
+        let mut lr = [v + 20.0 * tail_l, v + 20.0 * tail_r];
+        for (x, f) in lr.iter_mut().zip(&mut lps) {
+            for b in f.iter_mut() {
+                *x = b.tick(*x);
+            }
+        }
+        out.extend(lr);
+    }
+    let max = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    out.iter_mut().for_each(|s| *s *= peak / max);
+    out
+}
+
+/// Loudest 2 ms of content above 9 kHz, per 2 ms window (dB).
+fn treble_windows(x: &[f32]) -> Vec<f32> {
+    use dsp_core::biquad::{Biquad, FilterKind};
+    let mut hp: Vec<Biquad> = [0.51, 0.6, 0.9, 2.56]
+        .iter()
+        .map(|&q| Biquad::design(FilterKind::HighPass, 9000.0, q, SR))
+        .collect();
+    let y: Vec<f32> = x
+        .iter()
+        .map(|&s| hp.iter_mut().fold(s, |v, b| b.tick(v)))
+        .collect();
+    y.chunks_exact(96)
+        .map(|w| {
+            10.0 * (w.iter().map(|s| s * s).sum::<f32>() / 96.0)
+                .max(1e-20)
+                .log10()
+        })
+        .collect()
+}
+
+#[test]
+fn voices_come_through_without_pops() {
+    // Speech holds no sound above 5 kHz, and everything in the chain is a
+    // filter or a slowly moving gain, so nothing should appear above
+    // 9 kHz. Pops (gain jumps, clipping, filter swaps) are brief bursts of
+    // treble. Played quiet, normal and loud (over the limiter's ceiling,
+    // like mastered music), with each dynamic EQ preset.
+    let frames = 48_000 * 8;
+    for peak in [0.05f32, 0.3, 1.0] {
+        let sp = speech(frames, peak);
+        let input = stereo_input(frames, |i| (sp[2 * i], sp[2 * i + 1]));
+        let treble_in = treble_windows(&channel(&input, DEVICE_CHANNELS, 0));
+        for preset in [
+            None,
+            Some(eq::PresetKind::Music),
+            Some(eq::PresetKind::Game),
+            Some(eq::PresetKind::Movie),
+        ] {
+            let mut e = engine(dry());
+            e.set_eq(crate::EqSettings {
+                dynamic: preset.map(eq::DynamicPreset::default_for),
+                ..crate::EqSettings::default()
+            });
+            let (out, _) = run(&mut e, &input);
+            for ear in 0..2 {
+                let treble = treble_windows(&channel(&out, 2, ear));
+                let pops: Vec<usize> = treble
+                    .iter()
+                    .zip(&treble_in)
+                    .enumerate()
+                    .skip(50)
+                    .filter(|(_, (o, i))| **o > -75.0 && **o > **i + 15.0)
+                    .map(|(k, _)| k)
+                    .collect();
+                assert!(
+                    pops.is_empty(),
+                    "peak {peak}, {preset:?}, ear {ear}: {} pops, first at {:.3} s",
+                    pops.len(),
+                    pops[0] as f32 * 96.0 / SR
+                );
+            }
+        }
+    }
+}

@@ -3,7 +3,7 @@
 //! its frequency region is below / above a threshold. Presets for Music,
 //! Game and Movie; every preset is editable and scaled by an Intensity slider.
 
-use dsp_core::biquad::{Biquad, Coeffs, FilterKind};
+use dsp_core::biquad::{Biquad, FilterKind};
 use serde::{Deserialize, Serialize};
 
 use crate::MAX_CHANNELS;
@@ -13,8 +13,16 @@ pub const MAX_DYNAMIC_BANDS: usize = 16;
 /// Gain is recomputed every this many samples.
 const CONTROL_INTERVAL: usize = 32;
 /// Boosts are not applied to content this far below threshold (avoids
-/// lifting noise in near-silence).
+/// lifting noise in near-silence). They fade out over the last
+/// `BOOST_GATE_FADE_DB` before it: a hard edge would snap the gain by the
+/// whole boost as a sound's tail crossed it (a click at word endings).
 const BOOST_GATE_DB: f32 = 40.0;
+const BOOST_GATE_FADE_DB: f32 = 12.0;
+/// The level detector averages power over at least this long, and over at
+/// least two periods of the band's frequency, so the gain follows the
+/// sound's loudness rather than the shape of each wave (gain that moves
+/// within a cycle is distortion).
+const MIN_DETECT_MS: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,7 +104,8 @@ impl DynamicBand {
             DynamicDirection::BoostBelow => {
                 let under = self.threshold_db - level_db;
                 if under > 0.0 && under < BOOST_GATE_DB {
-                    (under * slope).min(self.max_db)
+                    let fade = ((BOOST_GATE_DB - under) / BOOST_GATE_FADE_DB).min(1.0);
+                    (under * slope).min(self.max_db) * fade
                 } else {
                     0.0
                 }
@@ -183,14 +192,25 @@ impl DynamicPreset {
 struct BandState {
     band: DynamicBand,
     detector: Biquad,
+    /// Smoothing for the detector's power (see `MIN_DETECT_MS`).
+    power_k: f32,
+    power: f32,
     env: f32,
     attack: f32,
     release: f32,
     gain_db: f32,
-    applied_db: f32,
+    /// Linear gain of the band's bell now, and its per-sample glide.
+    gain: f32,
+    step: f32,
 }
 
 /// Runs a [`DynamicPreset`] on interleaved audio (linked detection).
+///
+/// Each band is a fixed 0 dB-peak band-pass added back in parallel:
+/// `y = x + (g − 1)·bandpass(x)`, which is a bell of gain `g` at the
+/// band's frequency. Only `g` moves, gliding sample by sample, so gain
+/// changes never disturb a filter's state (swapping a bell filter's
+/// coefficients mid-signal clicks).
 #[derive(Debug, Clone)]
 pub struct DynamicProcessor {
     sample_rate: f32,
@@ -198,7 +218,7 @@ pub struct DynamicProcessor {
     intensity: f32,
     count: usize,
     bands: [Option<BandState>; MAX_DYNAMIC_BANDS],
-    /// `filters[band * MAX_CHANNELS + channel]`
+    /// `filters[band * MAX_CHANNELS + channel]`: the bands' band-passes.
     filters: Vec<Biquad>,
     counter: usize,
 }
@@ -225,21 +245,32 @@ impl DynamicProcessor {
         };
         self.intensity = p.intensity;
         let n = p.bands.len().min(MAX_DYNAMIC_BANDS);
+        let sr = self.sample_rate;
         for (i, band) in p.bands.iter().take(n).enumerate() {
-            let coeff = |ms: f32| (-1.0 / (ms * 1e-3 * self.sample_rate)).exp();
+            let coeff = |ms: f32| (-1.0 / (ms * 1e-3 * sr)).exp();
             let keep =
                 self.bands[i].filter(|s| s.band.freq_hz == band.freq_hz && s.band.q == band.q);
+            if keep.is_none() {
+                let bp = Biquad::design(FilterKind::BandPass, band.freq_hz, band.q, sr);
+                for c in 0..MAX_CHANNELS {
+                    self.filters[i * MAX_CHANNELS + c] = bp;
+                }
+            }
+            let window_ms = MIN_DETECT_MS.max(2000.0 / band.freq_hz.max(1.0));
             self.bands[i] = Some(BandState {
                 band: *band,
                 detector: keep.map_or_else(
-                    || Biquad::design(FilterKind::BandPass, band.freq_hz, band.q, self.sample_rate),
+                    || Biquad::design(FilterKind::BandPass, band.freq_hz, band.q, sr),
                     |s| s.detector,
                 ),
+                power_k: 1.0 - coeff(window_ms),
+                power: keep.map_or(0.0, |s| s.power),
                 env: keep.map_or(-120.0, |s| s.env),
                 attack: coeff(band.attack_ms),
                 release: coeff(band.release_ms),
                 gain_db: keep.map_or(0.0, |s| s.gain_db),
-                applied_db: f32::NAN,
+                gain: keep.map_or(1.0, |s| s.gain),
+                step: 0.0,
             });
         }
         self.count = n;
@@ -260,7 +291,9 @@ impl DynamicProcessor {
             for b in 0..self.count {
                 let st = self.bands[b].as_mut().expect("set() fills 0..count");
                 let d = st.detector.tick(mono);
-                let level = 10.0 * (2.0 * d * d).max(1e-12).log10();
+                st.power += st.power_k * (d * d - st.power);
+                // Twice the mean power: a sine's peak level, as before.
+                let level = 10.0 * (2.0 * st.power).max(1e-12).log10();
                 let k = if level > st.env {
                     st.attack
                 } else {
@@ -269,20 +302,24 @@ impl DynamicProcessor {
                 st.env = level + (st.env - level) * k;
             }
             if self.counter == 0 {
-                self.update_filters();
+                self.update_gains();
             }
             self.counter = (self.counter + 1) % CONTROL_INTERVAL;
-            for (c, s) in frame.iter_mut().enumerate() {
-                let mut x = *s;
-                for b in 0..self.count {
-                    x = self.filters[b * MAX_CHANNELS + c].tick(x);
+            for b in 0..self.count {
+                let st = self.bands[b].as_mut().expect("set() fills 0..count");
+                st.gain += st.step;
+                let extra = st.gain - 1.0;
+                for (c, s) in frame.iter_mut().enumerate() {
+                    // Band-passes run in series on the running signal, like
+                    // the bells they stand for.
+                    let bp = self.filters[b * MAX_CHANNELS + c].tick(*s);
+                    *s += extra * bp;
                 }
-                *s = x;
             }
         }
     }
 
-    fn update_filters(&mut self) {
+    fn update_gains(&mut self) {
         for b in 0..self.count {
             let st = self.bands[b].as_mut().expect("set() fills 0..count");
             let target = if st.band.enabled {
@@ -291,18 +328,8 @@ impl DynamicProcessor {
                 0.0
             };
             st.gain_db = target;
-            if (target - st.applied_db).abs() > 0.05 || st.applied_db.is_nan() {
-                st.applied_db = target;
-                let c = Coeffs::design(
-                    FilterKind::Peak { gain_db: target },
-                    st.band.freq_hz,
-                    st.band.q,
-                    self.sample_rate,
-                );
-                for chn in 0..self.channels {
-                    self.filters[b * MAX_CHANNELS + chn].coeffs = c;
-                }
-            }
+            let lin = 10f32.powf(target / 20.0);
+            st.step = (lin - st.gain) / CONTROL_INTERVAL as f32;
         }
     }
 
@@ -310,8 +337,11 @@ impl DynamicProcessor {
         self.filters.iter_mut().for_each(Biquad::reset);
         for st in self.bands.iter_mut().flatten() {
             st.detector.reset();
+            st.power = 0.0;
             st.env = -120.0;
             st.gain_db = 0.0;
+            st.gain = 1.0;
+            st.step = 0.0;
         }
     }
 }

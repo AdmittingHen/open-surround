@@ -184,7 +184,10 @@ impl DirectAmbient {
     /// next `UPDATE` samples.
     fn retarget(&mut self) {
         for b in 0..BANDS {
-            let target = gains_for(self.cov[b]);
+            let Some(target) = gains_for(self.cov[b]) else {
+                self.step[b] = [0.0; 10];
+                continue;
+            };
             for ((d, t), g) in self.step[b].iter_mut().zip(target).zip(self.gains[b]) {
                 *d = (t - g) / UPDATE as f32;
             }
@@ -196,23 +199,33 @@ impl DirectAmbient {
 /// equal power. Solve for the source power and pan from the band's
 /// powers and cross power, then share each channel between direct and
 /// ambient so its energy is kept, and place the source across L/C/R.
-fn gains_for([pl, pr, x]: [f32; 3]) -> Gains {
+fn gains_for([pl, pr, x]: [f32; 3]) -> Option<Gains> {
     if pl + pr < SILENT {
-        return ALL_DIRECT;
+        // Silence: keep the gains the sound had, so it comes back where it
+        // was instead of jumping from a default.
+        return None;
     }
     // Coherence below the floor: treat as unrelated; ease in above it.
     let coherence = x.abs() / (pl * pr).max(SILENT * SILENT).sqrt();
     let trust = ((coherence - NO_COHERENCE) / (FULL_COHERENCE - NO_COHERENCE)).clamp(0.0, 1.0);
     let x = x * trust;
+    // Source power in the left (`ps`) and right (`q` = a²·ps) channels:
+    // the two roots of the model, ps·q = x² and q − ps = pr − pl. Each is
+    // worked out in the form that stays accurate, so the gains change
+    // smoothly as the two sides drift apart: an unrelated, slightly
+    // louder side counts as a little direct sound on that side, rather
+    // than flipping between "all ambience" and "mostly direct".
     let d = pr - pl;
-    let ps = 0.5 * (-d + (d * d + 4.0 * x * x).sqrt());
-    if ps <= SILENT * 0.01 {
-        // Nothing in common between the two sides: all ambience.
-        return [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    }
-    let a = x / ps;
+    let root = (d * d + 4.0 * x * x).sqrt();
+    let (ps, q) = if d > 0.0 {
+        let q = 0.5 * (root + d);
+        (x * x / q.max(f32::MIN_POSITIVE), q)
+    } else {
+        let ps = 0.5 * (root - d);
+        (ps, x * x / ps.max(f32::MIN_POSITIVE))
+    };
     let dl = (ps / pl.max(SILENT)).clamp(0.0, 1.0);
-    let dr = (a * a * ps / pr.max(SILENT)).clamp(0.0, 1.0);
+    let dr = (q / pr.max(SILENT)).clamp(0.0, 1.0);
     let (gl, gr) = (dl.sqrt(), dr.sqrt());
     let mut g = [
         gl,
@@ -226,15 +239,14 @@ fn gains_for([pl, pr, x]: [f32; 3]) -> Gains {
         0.0,
         gr,
     ];
-    if a > 0.0 {
+    let total = ps + q;
+    if x > 0.0 && total > 0.0 {
         // Least-squares source estimate from the direct parts, at the
         // level the pair carried it (power Ps·(1 + a²); a centred sound
         // comes out at √2 of each side, +3 dB).
-        let n = 1.0 + a * a;
-        let amp = n.sqrt() / n;
-        let (sx, sy) = (amp * gl, amp * a * gr);
+        let (sx, sy) = ((ps / total).sqrt() * gl, (q / total).sqrt() * gr);
         // Pan angle: 0 hard left, ¼π centre, ½π hard right.
-        let theta = a.atan();
+        let theta = q.sqrt().atan2(ps.sqrt());
         let q = std::f32::consts::FRAC_PI_4;
         let (wl, wc, wr) = if theta < q {
             let u = theta / q * std::f32::consts::FRAC_PI_2;
@@ -245,7 +257,7 @@ fn gains_for([pl, pr, x]: [f32; 3]) -> Gains {
         };
         g[FRONT..].copy_from_slice(&[wl * sx, wl * sy, wc * sx, wc * sy, wr * sx, wr * sy]);
     }
-    g
+    Some(g)
 }
 
 #[cfg(test)]
