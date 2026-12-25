@@ -507,15 +507,15 @@ fn the_home_screen_meters_show_what_apps_play() {
     assert_eq!(snap.layout, Some(Layout::Stereo));
 }
 
-/// A steady stereo 220 Hz tone, fed as it is played (up to 16 blocks
-/// ahead: a real capture never holds back once its app has played, so the
-/// mixer may ask for that much cushion), until `stop` is set.
+/// A steady stereo 220 Hz tone, fed as it is played (up to 10 blocks
+/// ahead: as much cushion as the mixer may ask for, short of what it
+/// treats as a pile-up), until `stop` is set.
 fn tone_feeder(stop: Arc<AtomicBool>) -> rtrb::Consumer<f32> {
     let (mut p, c) = rtrb::RingBuffer::<f32>::new(48_000 * DEVICE_CHANNELS);
     std::thread::spawn(move || {
         let mut f = 0usize;
         while !stop.load(Ordering::Relaxed) {
-            if p.slots() < p.buffer().capacity() - 16 * 128 * DEVICE_CHANNELS {
+            if p.slots() < p.buffer().capacity() - 10 * 128 * DEVICE_CHANNELS {
                 std::thread::sleep(Duration::from_micros(50));
                 continue;
             }

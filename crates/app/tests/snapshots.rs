@@ -868,3 +868,65 @@ fn speaker_placement() {
             .all(Option::is_none)
     );
 }
+
+#[test]
+fn app_info() {
+    let mut app = rich_app();
+    app.per_app = true;
+    app.active_preset = Some(eq::PresetKind::Music);
+    let id = if cfg!(windows) { "cs2.exe" } else { "cs2" };
+    let _ = app.update(Message::AppInfo(Some(id.into())));
+    assert_eq!(app.info.as_deref(), Some(id));
+    // Live figures as a game playing 7.1 would give them.
+    let mut s = runtime::InsightSnapshot {
+        key: Some(1),
+        blocks: 500,
+        out_peak: vec![0.45, 0.4],
+        surround: true,
+        dynamic: vec![(80.0, 2.4), (10_000.0, 0.0), (4_500.0, -3.1)],
+        limiter_db: -1.8,
+        volume: 0.8,
+        ..runtime::InsightSnapshot::default()
+    };
+    for (i, p) in [0.5f32, 0.48, 0.3, 0.0, 0.0, 0.2, 0.22, 0.0, 0.0, 0.0, 0.0]
+        .iter()
+        .enumerate()
+    {
+        s.slot_in[i] = p * p;
+    }
+    for (i, p) in [
+        0.4f32, 0.38, 0.3, 0.1, 0.1, 0.25, 0.25, 0.12, 0.12, 0.0, 0.0,
+    ]
+    .iter()
+    .enumerate()
+    {
+        s.slot_out[i] = p * p;
+    }
+    s.in_peak[0] = 0.5;
+    s.in_peak[1] = 0.48;
+    s.in_peak[2] = 0.3;
+    s.in_peak[3] = 0.2;
+    s.in_peak[6] = 0.2;
+    s.in_peak[7] = 0.22;
+    app.insight = s;
+    // A music-like spectrum; the Music preset lifts the bass and lowers
+    // the harsh 4.5 kHz region.
+    let before: Vec<f32> = (0..56)
+        .map(|i| -22.0 - 0.45 * i as f32 + 3.0 * ((i as f32) * 0.7).sin())
+        .collect();
+    let after: Vec<f32> = before
+        .iter()
+        .enumerate()
+        .map(|(i, b)| match i {
+            2..=8 => b + 2.4,
+            38..=44 => b - 3.1,
+            _ => *b,
+        })
+        .collect();
+    app.spectrum_before = before;
+    app.spectrum_after = after;
+    app.info_settings = Some(app.settings.clone());
+    capture_tall(&app, "app_info", 1700.0);
+    let _ = app.update(Message::AppInfo(None));
+    assert!(app.info.is_none());
+}

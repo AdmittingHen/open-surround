@@ -91,7 +91,13 @@ choice!(DiagonalPick, f32, |d| format!("{d}\""));
 
 // ---------------------------------------------------------------- shell
 
+mod info;
+
 pub fn view(app: &App) -> Element<'_, Message> {
+    // An app's info view takes over the whole window.
+    if let Some(id) = &app.info {
+        return info::view(app, id);
+    }
     let nav = Screen::ALL.iter().fold(
         column![text(APP_NAME).size(22), space().height(12)].spacing(4),
         |col, &screen| {
@@ -1260,6 +1266,18 @@ fn mixer(app: &App) -> Element<'_, Message> {
         let header = row![
             info.width(LABEL_WIDTH),
             progress_bar(0.0..=1.0, meter(r.peak)).girth(8),
+            tooltip(
+                button(text("Info"))
+                    .style(button::secondary)
+                    .on_press(Message::AppInfo(Some(id.clone()))),
+                container(
+                    text("See, live, what surround, the dynamic EQ and the rest do to this app's sound.")
+                        .size(13)
+                )
+                .padding(8)
+                .style(container::rounded_box),
+                tooltip::Position::Top,
+            ),
         ]
         .spacing(12)
         .align_y(Alignment::Center);
@@ -2495,6 +2513,15 @@ fn dynamic(app: &App) -> Element<'_, Message> {
         scale: 100.0,
         help: "How strongly the dynamic EQ preset acts.",
     };
+    let speed = Spec {
+        label: "Change speed",
+        min: 0.0,
+        max: 1.0,
+        step: 0.01,
+        unit: "%",
+        scale: 100.0,
+        help: "How quickly the dynamic EQ reacts. Slower reacts to sound that lasts, not to short, sharp sounds.",
+    };
     let mut bands = column![].spacing(8);
     for (i, b) in preset.bands.iter().enumerate() {
         let live = if in_use {
@@ -2651,6 +2678,17 @@ fn dynamic(app: &App) -> Element<'_, Message> {
                     eq::DynamicPreset::default_for(app.dyn_tab).intensity,
                     Message::DynIntensity
                 ),
+                slider_row_reset(
+                    speed,
+                    preset.change_speed,
+                    eq::DynamicPreset::default_for(app.dyn_tab).change_speed,
+                    Message::DynSpeed
+                ),
+                text(format!(
+                    "Reacts to sound lasting about {:.0} ms or more.",
+                    eq::detect_window_ms(preset.change_speed)
+                ))
+                .size(12),
                 bands,
                 row![
                     button(text("Add band"))

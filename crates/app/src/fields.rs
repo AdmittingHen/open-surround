@@ -651,6 +651,10 @@ pub fn directions(label: &str) -> Option<(&'static str, &'static str)> {
             "Limits how far the band can change: subtle.",
             "Lets the band change a lot: a stronger effect.",
         ),
+        "Change speed" => (
+            "Slower: only sound that lasts (a held note, speech, a long rumble) moves the EQ; short, sharp sounds like hits and clicks barely change it. Smoother, fewer artifacts.",
+            "Faster: the EQ follows every hit and transient straight away. More responsive, but it can pump or sound jumpy.",
+        ),
         "Intensity" => (
             "Weaker dynamic EQ: closer to the untouched sound.",
             "Stronger dynamic EQ: the preset's character is more pronounced.",

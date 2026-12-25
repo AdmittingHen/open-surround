@@ -2835,6 +2835,7 @@ dependencies = [
  "platform-cpal",
  "platform-linux",
  "presets",
+ "realfft",
  "renderers",
  "rfd",
  "rtrb",

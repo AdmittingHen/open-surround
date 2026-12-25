@@ -451,6 +451,37 @@ impl Mixer {
             .collect()
     }
 
+    /// Look closely at app `id` (its info view is open): its first live
+    /// stream reports every stage; `None` stops. Cheap; call on each tick
+    /// (streams come and go).
+    pub fn inspect(&self, id: Option<&str>) {
+        let key = id.and_then(|id| {
+            let sh = self.shared.lock().ok()?;
+            sh.live
+                .iter()
+                .filter(|(_, l)| l.app.id == id)
+                .min_by_key(|(_, l)| l.gone_since.is_some())
+                .map(|(k, _)| *k)
+        });
+        self.ctl.apps().insight.inspect(key);
+    }
+
+    /// The inspected app's figures (see [`Mixer::inspect`]).
+    pub fn insight(&self) -> runtime::InsightSnapshot {
+        self.ctl.apps().insight.snapshot()
+    }
+
+    /// The settings app `id` plays with (its profile applied).
+    pub fn settings_for(&self, id: &str) -> Option<Settings> {
+        let sh = self.shared.lock().ok()?;
+        let app = sh
+            .live
+            .values()
+            .find(|l| l.app.id == id)
+            .map(|l| l.app.clone())?;
+        Some(effective(&sh.settings, &self.known, &app))
+    }
+
     pub fn shutdown(mut self) {
         self.halt();
     }

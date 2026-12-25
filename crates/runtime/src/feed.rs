@@ -29,7 +29,7 @@ const RATIO_PER_SEC: f64 = 0.1;
 /// Blocks queued before playing, at least, and the most extra margin
 /// it grows to after running dry (on top of the burst size).
 pub(crate) const PRIME_BLOCKS: usize = 2;
-const MAX_MARGIN_BLOCKS: usize = 12;
+const MAX_MARGIN_BLOCKS: usize = 8;
 /// Frames faded at a start, a stop or a seam.
 const SEAM: usize = 64;
 
@@ -105,6 +105,9 @@ pub(crate) struct Feed {
     /// Frames in the ring after the last read, and the biggest burst
     /// that arrived between two reads, this window and the last.
     after_read: usize,
+    /// The three largest arrivals this window (largest first); the third
+    /// is the burst size, so a one-off stall isn't taken for one.
+    top: [usize; 3],
     burst: usize,
     burst_last: usize,
     burst_count: usize,
@@ -117,6 +120,11 @@ pub(crate) struct Feed {
     fade_in: usize,
     /// Last block played (to fade out from when it runs dry).
     last: Vec<f32>,
+    /// What would have followed when queued audio was trimmed: the next
+    /// block crossfades from it into the newer audio, so the jump is
+    /// smooth.
+    seam: Vec<f32>,
+    seam_len: usize,
 }
 
 impl Feed {
@@ -133,6 +141,7 @@ impl Feed {
             ratio: 1.0,
             fill: 0.0,
             after_read: 0,
+            top: [0; 3],
             burst: 0,
             burst_last: 0,
             burst_count: 0,
@@ -143,6 +152,8 @@ impl Feed {
             waited: 0,
             fade_in: SEAM,
             last: vec![0.0; block * CH],
+            seam: vec![0.0; SEAM * CH],
+            seam_len: 0,
         };
         me.restart();
         me
@@ -204,11 +215,16 @@ impl Feed {
             0
         };
         self.started = true;
-        self.burst = self.burst.max(arrived);
+        if arrived > self.top[2] {
+            self.top[2] = arrived;
+            self.top.sort_unstable_by(|a, b| b.cmp(a));
+        }
+        self.burst = self.top[2];
         self.burst_count += 1;
         let window = (5.0 * self.rate) as usize / b.max(1);
         if self.burst_count >= window {
             self.burst_last = self.burst;
+            self.top = [0; 3];
             self.burst = 0;
             self.burst_count = 0;
         }
@@ -216,16 +232,55 @@ impl Feed {
         // A real pile-up (a stall, or audio queued while starting): drop
         // the part beyond the limit rather than lag behind for seconds
         // (what's left is drained by playing slightly faster).
-        let limit = self.prime_at() + 8 * b + self.burst.max(self.burst_last);
+        let keep = self.prime_at() + 8 * b;
+        let limit = keep + self.burst.max(self.burst_last).max(2 * SEAM);
         let mut avail = avail;
         if avail > limit {
-            let drop = avail - limit;
+            // One clean, crossfaded jump (always longer than the
+            // crossfade), keeping a few blocks to drain by playing faster.
+            let drop = avail - keep;
             if let Ok(c) = self.ring.read_chunk(drop * CH) {
+                let (x, y) = c.as_slices();
+                let dropped = |f: usize, ch: usize| {
+                    let i = f * CH + ch;
+                    if i < x.len() { x[i] } else { y[i - x.len()] }
+                };
+                if self.primed {
+                    // The continuation we skip over: buffered frames from
+                    // the read position, then the start of what's dropped.
+                    let from = self.pos.ceil() as usize;
+                    for f in 0..SEAM {
+                        let k = from + f;
+                        for ch in 0..CH {
+                            self.seam[f * CH + ch] = if k < self.len {
+                                self.buf[k * CH + ch]
+                            } else if k - self.len < drop {
+                                dropped(k - self.len, ch)
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    self.seam_len = SEAM.min(b);
+                    // Carry on from the end of the dropped audio (its last
+                    // frames are the taps' history).
+                    for f in 0..HIST {
+                        let src = (drop + f).saturating_sub(HIST);
+                        for ch in 0..CH {
+                            self.buf[f * CH + ch] = if drop + f >= HIST {
+                                dropped(src, ch)
+                            } else {
+                                0.0
+                            };
+                        }
+                    }
+                    self.len = HIST;
+                    self.pos = HIST as f64;
+                }
                 c.commit_all();
             }
             avail = self.frames();
             r.dropped = true;
-            self.fade_in = SEAM;
         }
 
         if !self.primed {
@@ -323,6 +378,17 @@ impl Feed {
             let n = self.fade_in.min(b);
             fade(out, 0, n, true);
             self.fade_in = 0;
+        }
+        if self.seam_len > 0 {
+            let n = self.seam_len.min(b);
+            for f in 0..n {
+                let w = (f + 1) as f32 / (n + 1) as f32;
+                for c in 0..CH {
+                    let k = f * CH + c;
+                    out[k] = out[k] * w + self.seam[k] * (1.0 - w);
+                }
+            }
+            self.seam_len = 0;
         }
 
         // Advance and drop what's no longer needed for the taps.
@@ -462,6 +528,38 @@ mod tests {
                 worst_bend(settled)
             );
         }
+    }
+
+    #[test]
+    fn trimming_a_pile_up_does_not_click() {
+        // Playing steadily, then a stall dumps 500 ms at once (a smaller
+        // dump is just played a touch faster until it is used up).
+        let (mut p, c) = rtrb::RingBuffer::<f32>::new(SR as usize * CH);
+        let mut feed = Feed::new(c, B, SR);
+        let mut out = vec![0.0f32; B * CH];
+        let mut left = Vec::new();
+        let mut n = 0usize;
+        let mut push = |p: &mut rtrb::Producer<f32>, frames: usize| {
+            for _ in 0..frames {
+                let v = (n as f64 * 0.05).sin() as f32 * 0.5;
+                for ch in 0..CH {
+                    let _ = p.push(if ch < 2 { v } else { 0.0 });
+                }
+                n += 1;
+            }
+        };
+        let mut dropped = 0;
+        for i in 0..2000 {
+            push(&mut p, if i == 1000 { B + 24_000 } else { B });
+            let r = feed.read(&mut out);
+            dropped += usize::from(r.dropped);
+            left.extend(out.iter().step_by(CH).copied());
+        }
+        assert_eq!(dropped, 1, "trimmed once");
+        let after = &left[left.len() / 4..];
+
+        // A jump straight to the newer audio would bend by up to ~1.
+        assert!(worst_bend(after) < 0.05, "click: {}", worst_bend(after));
     }
 
     #[test]

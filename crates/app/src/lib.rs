@@ -10,6 +10,7 @@ pub mod fields;
 pub mod mixer;
 pub mod platform;
 pub mod single;
+mod spectrum;
 pub mod tray;
 mod ui;
 
@@ -320,6 +321,9 @@ pub enum Message {
     // Dynamic
     DynTab(PresetKind),
     DynIntensity(f32),
+    DynSpeed(f32),
+    /// Open (or close, `None`) an app's info view.
+    AppInfo(Option<String>),
     DynValue(usize, DynField, f32),
     DynDirection(usize, DynamicDirection),
     DynEnabled(usize, bool),
@@ -403,6 +407,14 @@ pub struct App {
     pub profile_name_buffer: String,
     /// Apps that played through Open Surround since launch.
     pub mixer_rows: Vec<mixer::MixerRow>,
+    /// The app whose info view fills the window (its mixer id), and its
+    /// live figures: what each stage does, and the spectrum before and
+    /// after the dynamic EQ (dB per band, smoothed for reading).
+    pub info: Option<String>,
+    pub insight: runtime::InsightSnapshot,
+    pub info_settings: Option<presets::Settings>,
+    pub spectrum_before: Vec<f32>,
+    pub spectrum_after: Vec<f32>,
     /// Why per-app mixing is unavailable in the current mode, if it is.
     pub mixer_note: Option<String>,
     /// Screen and window detection (None in previews / unsupported OS).
@@ -502,6 +514,11 @@ impl App {
             profile_selected: 0,
             profile_name_buffer: first_profile,
             mixer_rows: Vec::new(),
+            info: None,
+            insight: runtime::InsightSnapshot::default(),
+            info_settings: None,
+            spectrum_before: Vec::new(),
+            spectrum_after: Vec::new(),
             mixer_note: None,
             per_app: false,
             dismissed_issues: std::collections::HashSet::new(),
@@ -669,10 +686,11 @@ impl App {
         Subscription::batch([
             // Meters need 10 updates a second while a window shows them;
             // in the tray, a slow tick is plenty (saves CPU and wake-ups).
-            iced::time::every(Duration::from_millis(if self.window.is_some() {
-                100
-            } else {
-                500
+            // The info view's moving pictures want ~20 a second.
+            iced::time::every(Duration::from_millis(match (&self.window, &self.info) {
+                (Some(_), Some(_)) => 50,
+                (Some(_), None) => 100,
+                _ => 500,
             }))
             .map(|_| Message::Tick),
             window::close_requests().map(Message::CloseRequested),
@@ -1460,6 +1478,18 @@ impl App {
                 self.dyn_mut().intensity = v;
                 self.changed();
             }
+            Message::DynSpeed(v) => {
+                self.dyn_mut().change_speed = v;
+                self.changed();
+            }
+            Message::AppInfo(id) => {
+                self.info = id;
+                self.insight = runtime::InsightSnapshot::default();
+                self.spectrum_before.clear();
+                self.spectrum_after.clear();
+                self.info_settings = None;
+                self.refresh_info();
+            }
             Message::DynValue(i, f, v) => self.edit_dyn(i, |b| match f {
                 DynField::Freq => b.freq_hz = fields::pos_to_freq(v),
                 DynField::Q => b.q = v,
@@ -1736,8 +1766,31 @@ impl App {
         iced::exit()
     }
 
+    /// The info view's live figures (every tick while it is open).
+    fn refresh_info(&mut self) {
+        let Some(m) = self.running.as_ref().and_then(Running::mixer) else {
+            return;
+        };
+        m.inspect(self.info.as_deref());
+        let Some(id) = self.info.clone() else {
+            return;
+        };
+        self.insight = m.insight();
+        if self.ticks.is_multiple_of(10) || self.info_settings.is_none() {
+            self.info_settings = m.settings_for(&id);
+        }
+        let rate = self.status.sample_rate.max(1) as f32;
+        let before = spectrum::bands(&self.insight.before_dynamic, rate);
+        let after = spectrum::bands(&self.insight.after_dynamic, rate);
+        spectrum::smooth(&mut self.spectrum_before, &before);
+        spectrum::smooth(&mut self.spectrum_after, &after);
+    }
+
     fn tick(&mut self) -> Task<Message> {
         self.ticks += 1;
+        if self.info.is_some() && self.window.is_some() {
+            self.refresh_info();
+        }
         // Windows Direct mode: hand changed settings to the APO.
         if self.settings.windows_mode == presets::WindowsMode::Direct
             && cfg!(windows)
@@ -1761,7 +1814,9 @@ impl App {
         }
         if let Some(m) = self.running.as_ref().and_then(Running::mixer)
             && self.window.is_some()
-            && self.ticks.is_multiple_of(3)
+            && self
+                .ticks
+                .is_multiple_of(if self.info.is_some() { 6 } else { 3 })
         {
             self.mixer_rows = m.rows();
             // A dismissed notice comes back if its problem ends and recurs.
@@ -1772,7 +1827,11 @@ impl App {
             self.dismissed_issues.retain(|k| active.contains(k));
         }
         // About once a second either way (the tick is slower in the tray).
-        let second = if self.window.is_some() { 10 } else { 2 };
+        let second = match (&self.window, &self.info) {
+            (Some(_), Some(_)) => 20,
+            (Some(_), None) => 10,
+            _ => 2,
+        };
         if self.ticks.is_multiple_of(second) {
             self.refresh_screens();
         }

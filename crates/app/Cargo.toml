@@ -29,6 +29,7 @@ presets = { path = "../presets" }
 renderers = { path = "../renderers" }
 runtime = { path = "../runtime" }
 rtrb = "0.4"
+realfft = "3.5"
 rfd = "0.18"
 auto-launch = "0.6"
 # Only for `--features cpal-check` on Linux; Windows/macOS get it below.

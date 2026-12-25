@@ -11,7 +11,10 @@ pub mod autoeq;
 pub mod dynamic;
 pub mod parametric;
 
-pub use dynamic::{DynamicBand, DynamicDirection, DynamicPreset, DynamicProcessor, PresetKind};
+pub use dynamic::{
+    DEFAULT_CHANGE_SPEED, DynamicBand, DynamicDirection, DynamicPreset, DynamicProcessor,
+    PresetKind, detect_window_ms,
+};
 pub use parametric::{Band, BandType, EqProcessor, ParametricEq};
 
 /// Most bands one EQ can hold (keeps processing allocation-free).
