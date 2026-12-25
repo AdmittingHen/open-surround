@@ -543,12 +543,12 @@ pub fn directions(label: &str) -> Option<(&'static str, &'static str)> {
         ),
         // Per layout
         "Center extraction" => (
-            "Voices and centred sounds stay spread across left and right, as in the original stereo.",
-            "Each sound is placed across left, centre and right, playing from at most two speakers: clearer dialogue and the cleanest sound (in between mixes both, which can sound slightly hollow).",
+            "0 %: voices and centred sounds stay spread across left and right, as in the original stereo: the most natural (the default).",
+            "Sounds are re-placed across left, centre and right: more focused dialogue, but voices can change tone as they move between the centre and the sides (in between mixes both, which can sound hollow).",
         ),
         "Ambience to rear" => (
             "Everything stays in front of you.",
-            "Echoes, crowd and room sound move to the virtual surrounds behind you: more immersive.",
+            "Echoes, crowd and room sound are also played from the virtual surrounds behind you: more immersive (nothing is taken out of the front).",
         ),
         "Stereo width" => (
             "Narrower front image, toward mono.",

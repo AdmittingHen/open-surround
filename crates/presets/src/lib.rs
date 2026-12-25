@@ -58,7 +58,7 @@ pub enum WindowsMode {
 
 /// Everything the app saves between runs.
 /// Current settings format version (see [`Settings::migrate`]).
-pub const SETTINGS_VERSION: u32 = 2;
+pub const SETTINGS_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -161,6 +161,24 @@ impl Settings {
                         && (p.center_extraction - 0.5).abs() < 1e-6
                     {
                         p.center_extraction = 1.0;
+                    }
+                }
+            }
+        }
+        if self.version < 3 {
+            // Version 3: centre extraction defaults to 0 again. Moving a
+            // voice between the virtual centre speaker (during words) and
+            // the left/right pair (in its reverb) changed its tone every
+            // syllable, which sounded bubbly. Settings still on the
+            // version-2 default of 100 % go back to 0.
+            let maps = std::iter::once(&mut self.layouts)
+                .chain(self.profiles.iter_mut().map(|p| &mut p.layouts));
+            for map in maps {
+                for name in [Layout::Stereo.name(), Layout::Stereo21.name()] {
+                    if let Some(p) = map.get_mut(name)
+                        && (p.center_extraction - 1.0).abs() < 1e-6
+                    {
+                        p.center_extraction = 0.0;
                     }
                 }
             }
@@ -479,26 +497,32 @@ mod tests {
     use eq::{Band, BandType};
 
     #[test]
-    fn old_default_centre_extraction_moves_to_full() {
-        let mut s = Settings {
-            version: 1,
-            ..Settings::default()
-        };
-        for p in s.layouts.values_mut() {
-            p.center_extraction = 0.5;
+    fn old_default_centre_extractions_move_to_the_current_default() {
+        // Version 1's default (50 %) and version 2's (100 %) both end at 0.
+        for (version, old) in [(1, 0.5), (2, 1.0)] {
+            let mut s = Settings {
+                version,
+                ..Settings::default()
+            };
+            for p in s.layouts.values_mut() {
+                p.center_extraction = old;
+            }
+            s.layouts.get_mut("2.1").unwrap().center_extraction = 0.3;
+            let s = s.sanitized();
+            assert_eq!(s.version, SETTINGS_VERSION);
+            assert_eq!(
+                s.layouts["2.0"].center_extraction, 0.0,
+                "from version {version}"
+            );
+            assert_eq!(
+                s.layouts["2.1"].center_extraction, 0.3,
+                "a user's own value stays"
+            );
         }
-        s.layouts.get_mut("2.1").unwrap().center_extraction = 0.3;
-        let s = s.sanitized();
-        assert_eq!(s.version, SETTINGS_VERSION);
-        assert_eq!(s.layouts["2.0"].center_extraction, 1.0);
-        assert_eq!(
-            s.layouts["2.1"].center_extraction, 0.3,
-            "a user's own value stays"
-        );
-        // Once migrated, 50% is a choice and stays.
-        let mut again = s.clone();
-        again.layouts.get_mut("2.0").unwrap().center_extraction = 0.5;
-        assert_eq!(again.sanitized().layouts["2.0"].center_extraction, 0.5);
+        // Once migrated, 100 % is a choice and stays.
+        let mut s = Settings::default();
+        s.layouts.get_mut("2.0").unwrap().center_extraction = 1.0;
+        assert_eq!(s.sanitized().layouts["2.0"].center_extraction, 1.0);
     }
 
     #[test]

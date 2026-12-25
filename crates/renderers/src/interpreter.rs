@@ -117,9 +117,7 @@ impl Interpreter {
                 let w = p.stereo_width;
                 let a = p.ambience_to_rear;
                 for i in 0..frames {
-                    let sp = self
-                        .split
-                        .tick(l[i], r[i], a * std::f32::consts::FRAC_1_SQRT_2);
+                    let sp = self.split.tick(l[i], r[i]);
                     // Centre extraction blends from the plain pair to the
                     // direct sound re-placed across L/C/R, where each sound
                     // plays from at most two speakers (fewer copies at the
@@ -143,9 +141,7 @@ impl Interpreter {
                 );
                 let a = p.ambience_to_rear;
                 for i in 0..frames {
-                    let sp = self
-                        .split
-                        .tick(l[i], r[i], a * std::f32::consts::FRAC_1_SQRT_2);
+                    let sp = self.split.tick(l[i], r[i]);
                     feeds[FL][i] = sp.left_direct + sp.left_rest;
                     feeds[FR][i] = sp.right_direct + sp.right_rest;
                     feeds[FC][i] = cc[i] * center_gain;
@@ -174,7 +170,7 @@ impl Interpreter {
                         let back = if has_back { 0.5 } else { 0.0 };
                         let l = feeds[FL][i] + 0.5 * feeds[SL][i] + back * feeds[BL][i];
                         let r = feeds[FR][i] + 0.5 * feeds[SR][i] + back * feeds[BR][i];
-                        let sp = self.split.tick(l, r, 0.0);
+                        let sp = self.split.tick(l, r);
                         self.height(i, &sp, synth_gain, feeds);
                     }
                 }

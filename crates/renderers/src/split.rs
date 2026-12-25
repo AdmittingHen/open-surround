@@ -25,7 +25,7 @@ const BANDS: usize = EDGES.len() + 1;
 /// whose products ripple at twice slow frequencies. Two smoothing stages,
 /// so a steady tone's ripple doesn't wobble the gains (that wobble is
 /// heard as a vibrating, "underwater" sound).
-const AVERAGE_SECS: [f32; BANDS] = [0.12, 0.08, 0.05, 0.035, 0.035, 0.035, 0.035];
+const AVERAGE_SECS: [f32; BANDS] = [0.3, 0.25, 0.2, 0.15, 0.15, 0.15, 0.15];
 /// Below this left/right coherence a band counts as all ambience; above
 /// `FULL_COHERENCE` the model is trusted as is. Estimates of truly
 /// unrelated sides never come out exactly 0, and without this floor
@@ -53,10 +53,12 @@ pub struct Split {
     /// The uncorrelated (ambient) part of each channel.
     pub left_ambient: f32,
     pub right_ambient: f32,
-    /// What stays in the front of each channel besides its direct part,
-    /// once `rear` of the ambience goes backwards, so that front and back
-    /// together keep each band's energy (direct and ambient parts of a
-    /// band are copies of one signal, so they can't simply be added).
+    /// What stays in the front of each channel besides its direct part:
+    /// the rest of the channel, so the front always carries all of the
+    /// sound (direct plus rest = the input). Ambience is only ever added
+    /// behind, never taken from the front: a double-tracked guitar looks
+    /// like "ambience" (the two sides don't match), and moving it away
+    /// made it fade out.
     pub left_rest: f32,
     pub right_rest: f32,
 }
@@ -122,11 +124,9 @@ impl DirectAmbient {
         self.count = 0;
     }
 
-    /// Split one stereo sample; `rear` (0..1) is the share of the ambience
-    /// that will be sent backwards (see [`Split::left_rest`]).
+    /// Split one stereo sample.
     #[inline]
-    pub fn tick(&mut self, l: f32, r: f32, rear: f32) -> Split {
-        let keep = 1.0 - rear * rear;
+    pub fn tick(&mut self, l: f32, r: f32) -> Split {
         let bands = [self.bands(0, l), self.bands(1, r)];
         if self.count == 0 {
             self.retarget();
@@ -154,13 +154,8 @@ impl DirectAmbient {
             }
             out.left_ambient += g[AL] * x;
             out.right_ambient += g[AR] * y;
-            for (rest, (d, a), v) in [
-                (&mut out.left_rest, (g[DL], g[AL]), x),
-                (&mut out.right_rest, (g[DR], g[AR]), y),
-            ] {
-                let front = (d * d + keep * a * a).max(0.0).sqrt();
-                *rest += (front - d) * v;
-            }
+            out.left_rest += (1.0 - g[DL]) * x;
+            out.right_rest += (1.0 - g[DR]) * y;
         }
         out
     }
@@ -206,7 +201,7 @@ fn gains_for([pl, pr, x]: [f32; 3]) -> Option<Gains> {
         return None;
     }
     // Coherence below the floor: treat as unrelated; ease in above it.
-    let coherence = x.abs() / (pl * pr).max(SILENT * SILENT).sqrt();
+    let coherence = (x.abs() / (pl * pr).max(f32::MIN_POSITIVE).sqrt()).min(1.0);
     let trust = ((coherence - NO_COHERENCE) / (FULL_COHERENCE - NO_COHERENCE)).clamp(0.0, 1.0);
     let x = x * trust;
     // Source power in the left (`ps`) and right (`q` = a²·ps) channels:
@@ -217,15 +212,25 @@ fn gains_for([pl, pr, x]: [f32; 3]) -> Option<Gains> {
     // than flipping between "all ambience" and "mostly direct".
     let d = pr - pl;
     let root = (d * d + 4.0 * x * x).sqrt();
-    let (ps, q) = if d > 0.0 {
+    // The direct forms are exact and symmetric unless one root is a small
+    // difference of large numbers; only then use the product form.
+    let (ps, q) = if d > 0.5 * root {
         let q = 0.5 * (root + d);
         (x * x / q.max(f32::MIN_POSITIVE), q)
-    } else {
+    } else if -d > 0.5 * root {
         let ps = 0.5 * (root - d);
         (ps, x * x / ps.max(f32::MIN_POSITIVE))
+    } else {
+        (0.5 * (root - d), 0.5 * (root + d))
     };
-    let dl = (ps / pl.max(SILENT)).clamp(0.0, 1.0);
-    let dr = (q / pr.max(SILENT)).clamp(0.0, 1.0);
+    // Within 0.5 % of all-direct counts as all-direct: the ambient gain is
+    // a square root, which would turn rounding into an audible trickle.
+    let full = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        if v > 0.995 { 1.0 } else { v }
+    };
+    let dl = full(ps / pl.max(f32::MIN_POSITIVE));
+    let dr = full(q / pr.max(f32::MIN_POSITIVE));
     let (gl, gr) = (dl.sqrt(), dr.sqrt());
     let mut g = [
         gl,
@@ -276,7 +281,7 @@ mod tests {
         (0..SR as usize)
             .map(|i| {
                 let (l, r) = f(i);
-                (l, r, s.tick(l, r, 0.4))
+                (l, r, s.tick(l, r))
             })
             .collect()
     }
@@ -313,6 +318,20 @@ mod tests {
     }
 
     #[test]
+    fn identical_sides_have_no_ambience_at_all() {
+        let mut seed = 6;
+        let out = run(|_| {
+            let s = noise(&mut seed) * 0.01;
+            (s, s)
+        });
+        let worst = out[4800..]
+            .iter()
+            .map(|(_, _, s)| s.left_ambient.abs().max(s.right_ambient.abs()))
+            .fold(0.0f32, f32::max);
+        assert_eq!(worst, 0.0, "no trickle into the ambience");
+    }
+
+    #[test]
     fn panned_sound_stays_direct_and_off_the_middle() {
         let mut seed = 2;
         let out = run(|_| (noise(&mut seed), 0.0));
@@ -341,6 +360,21 @@ mod tests {
             l > c * 0.3 && c > l * 0.3,
             "shared by left and centre: {l} {c}"
         );
+    }
+
+    #[test]
+    fn the_front_always_keeps_all_of_the_sound() {
+        // Two unrelated sides (like double-tracked guitars) look like
+        // ambience; the front must still carry every bit of them.
+        let (mut a, mut b) = (7, 8);
+        let out = run(|i| {
+            let swell = if (i / 12_000) % 2 == 0 { 1.0 } else { 0.2 };
+            (noise(&mut a) * swell, noise(&mut b) * swell)
+        });
+        for (l, r, s) in &out {
+            assert!((s.left_direct + s.left_rest - l).abs() < 1e-5);
+            assert!((s.right_direct + s.right_rest - r).abs() < 1e-5);
+        }
     }
 
     #[test]
