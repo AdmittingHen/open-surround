@@ -23,6 +23,22 @@ const BOOST_GATE_FADE_DB: f32 = 12.0;
 /// sound's loudness rather than the shape of each wave (gain that moves
 /// within a cycle is distortion).
 const MIN_DETECT_MS: f32 = 10.0;
+/// The detector's averaging time at change speed 0 (slowest): only sound
+/// that lasts moves the EQ. At speed 1 it is `MIN_DETECT_MS`.
+const SLOWEST_DETECT_MS: f32 = 600.0;
+/// Factory change speed (about 120 ms of averaging): a drum hit or a
+/// gunshot barely moves the gain, a held note or a speech passage does.
+pub const DEFAULT_CHANGE_SPEED: f32 = 0.4;
+
+/// How long the detector averages over at a change speed (0..1).
+pub fn detect_window_ms(change_speed: f32) -> f32 {
+    let s = change_speed.clamp(0.0, 1.0);
+    SLOWEST_DETECT_MS * (MIN_DETECT_MS / SLOWEST_DETECT_MS).powf(s)
+}
+
+fn default_change_speed() -> f32 {
+    DEFAULT_CHANGE_SPEED
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -139,6 +155,11 @@ pub struct DynamicPreset {
     pub kind: PresetKind,
     /// 0..1, scales every band's boost/cut.
     pub intensity: f32,
+    /// 0..1: how quickly the EQ follows the sound. Slow means it reacts to
+    /// what lasts (held notes, speech, a long rumble) and barely to short,
+    /// sharp sounds; fast follows every hit.
+    #[serde(default = "default_change_speed")]
+    pub change_speed: f32,
     pub bands: Vec<DynamicBand>,
 }
 
@@ -172,6 +193,7 @@ impl DynamicPreset {
         Self {
             kind,
             intensity: 0.7,
+            change_speed: DEFAULT_CHANGE_SPEED,
             bands,
         }
     }
@@ -181,6 +203,11 @@ impl DynamicPreset {
             self.intensity.clamp(0.0, 1.0)
         } else {
             0.7
+        };
+        self.change_speed = if self.change_speed.is_finite() {
+            self.change_speed.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_CHANGE_SPEED
         };
         self.bands.truncate(MAX_DYNAMIC_BANDS);
         self.bands = self.bands.into_iter().map(DynamicBand::clamped).collect();
@@ -256,7 +283,7 @@ impl DynamicProcessor {
                     self.filters[i * MAX_CHANNELS + c] = bp;
                 }
             }
-            let window_ms = MIN_DETECT_MS.max(2000.0 / band.freq_hz.max(1.0));
+            let window_ms = detect_window_ms(p.change_speed).max(2000.0 / band.freq_hz.max(1.0));
             self.bands[i] = Some(BandState {
                 band: *band,
                 detector: keep.map_or_else(
@@ -279,6 +306,14 @@ impl DynamicProcessor {
     /// Current gain (dB) of each band — for meters in the UI.
     pub fn band_gains_db(&self) -> impl Iterator<Item = f32> + '_ {
         self.bands[..self.count].iter().flatten().map(|s| s.gain_db)
+    }
+
+    /// Centre frequency of each band (same order as the gains).
+    pub fn band_freqs(&self) -> impl Iterator<Item = f32> + '_ {
+        self.bands[..self.count]
+            .iter()
+            .flatten()
+            .map(|s| s.band.freq_hz)
     }
 
     pub fn process(&mut self, data: &mut [f32]) {
@@ -383,6 +418,7 @@ mod tests {
         let preset = DynamicPreset {
             kind: PresetKind::Movie,
             intensity: 1.0,
+            change_speed: DEFAULT_CHANGE_SPEED,
             bands: vec![band],
         };
         let mut p = DynamicProcessor::new(SR, 2);
@@ -436,6 +472,53 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(err < 1e-4, "{err}");
+    }
+
+    #[test]
+    fn short_hits_barely_move_it_but_lasting_sound_does() {
+        // A loud 15 ms hit against a sustained loud tone of the same level:
+        // at the default (slow-ish) speed the hit should cut far less.
+        let band = DynamicBand::new(
+            1000.0,
+            1.0,
+            -20.0,
+            4.0,
+            1.0,
+            50.0,
+            12.0,
+            DynamicDirection::CutAbove,
+        );
+        let cut_after = |speed: f32, secs: f32| {
+            let preset = DynamicPreset {
+                kind: PresetKind::Movie,
+                intensity: 1.0,
+                change_speed: speed,
+                bands: vec![band],
+            };
+            let mut p = DynamicProcessor::new(SR, 2);
+            p.set(Some(&preset));
+            let mut data = tone(1000.0, 0.5, secs);
+            p.process(&mut data);
+            -p.band_gains_db().next().unwrap()
+        };
+        let hit = cut_after(DEFAULT_CHANGE_SPEED, 0.015);
+        let held = cut_after(DEFAULT_CHANGE_SPEED, 1.0);
+        assert!(held > 5.0, "a held loud tone is cut: {held} dB");
+        assert!(hit < held * 0.35, "a short hit barely: {hit} vs {held} dB");
+        // At full speed the same hit moves it much more.
+        let fast_hit = cut_after(1.0, 0.015);
+        assert!(
+            fast_hit > hit * 2.0,
+            "fast follows hits: {fast_hit} vs {hit}"
+        );
+    }
+
+    #[test]
+    fn presets_saved_without_change_speed_still_load() {
+        let mut v = serde_json::to_value(DynamicPreset::default_for(PresetKind::Game)).unwrap();
+        v.as_object_mut().unwrap().remove("change_speed");
+        let p: DynamicPreset = serde_json::from_value(v).unwrap();
+        assert_eq!(p.change_speed, DEFAULT_CHANGE_SPEED);
     }
 
     #[test]

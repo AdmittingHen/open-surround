@@ -507,14 +507,15 @@ fn the_home_screen_meters_show_what_apps_play() {
     assert_eq!(snap.layout, Some(Layout::Stereo));
 }
 
-/// A steady stereo 220 Hz tone, fed as it is played (a few blocks ahead),
-/// until `stop` is set.
+/// A steady stereo 220 Hz tone, fed as it is played (up to 16 blocks
+/// ahead: a real capture never holds back once its app has played, so the
+/// mixer may ask for that much cushion), until `stop` is set.
 fn tone_feeder(stop: Arc<AtomicBool>) -> rtrb::Consumer<f32> {
     let (mut p, c) = rtrb::RingBuffer::<f32>::new(48_000 * DEVICE_CHANNELS);
     std::thread::spawn(move || {
         let mut f = 0usize;
         while !stop.load(Ordering::Relaxed) {
-            if p.slots() < p.buffer().capacity() - 3 * 128 * DEVICE_CHANNELS {
+            if p.slots() < p.buffer().capacity() - 16 * 128 * DEVICE_CHANNELS {
                 std::thread::sleep(Duration::from_micros(50));
                 continue;
             }
@@ -591,4 +592,89 @@ fn settings_changes_do_not_click() {
     // engines or volumes would bend by a good part of the signal.
     let bend = max_bend(&out);
     assert!(bend < 0.01, "clicked: {bend} ({xruns} underruns)");
+}
+
+#[test]
+fn the_inspected_app_reports_what_each_stage_did() {
+    let snap = Arc::new(Mutex::new(None));
+    let s2 = snap.clone();
+    run(1500, move |c| {
+        let apps = c.apps().clone();
+        apps.insight.inspect(Some(7));
+        // Fed as it plays: the mixer drops a backlog to keep latency low.
+        let (mut feed, input) = rtrb::RingBuffer::<f32>::new(128 * DEVICE_CHANNELS * 64);
+        std::thread::spawn(move || {
+            let mut x = 12345u32;
+            for _ in 0..3000 {
+                while feed.slots() >= 128 * DEVICE_CHANNELS
+                    && feed.slots() > feed.buffer().capacity() / 2
+                {
+                    for ch in 0..128 * DEVICE_CHANNELS {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        let v = if ch % DEVICE_CHANNELS < 2 {
+                            ((x >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.5
+                        } else {
+                            0.0
+                        };
+                        let _ = feed.push(v);
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        });
+        c.add_app(
+            7,
+            input,
+            Box::new(|| {
+                let mut e = Engine::new(
+                    EngineConfig::new(48_000.0),
+                    Arc::new(SphericalHead::new(HeadSize::Medium, 48_000.0)),
+                    GlobalParams {
+                        room_mix: 0.0,
+                        ..GlobalParams::default()
+                    },
+                );
+                e.set_eq(renderers::EqSettings {
+                    dynamic: Some(eq::DynamicPreset::default_for(eq::PresetKind::Game)),
+                    ..renderers::EqSettings::default()
+                });
+                e
+            }),
+            Mix::default(),
+        );
+        std::thread::spawn(move || {
+            for _ in 0..400 {
+                std::thread::sleep(Duration::from_millis(5));
+                // While it plays (the run is faster than real time).
+                let s = apps.insight.snapshot();
+                let playing = s.in_peak[0] > 0.1;
+                if s.blocks > 50 && playing {
+                    *s2.lock().expect("snap") = Some(s);
+                    return;
+                }
+            }
+        });
+    });
+    let s = snap.lock().expect("snap").clone().expect("figures arrived");
+    assert_eq!(s.key, Some(7));
+    assert!(s.surround && !s.passthrough);
+    assert!(
+        s.in_peak[0] > 0.1 && s.in_peak[2] == 0.0,
+        "its own channels: {:?}",
+        s.in_peak
+    );
+    assert!(s.out_peak.iter().all(|p| *p > 0.01), "its output");
+    // Wide stereo: surround sends part of it to the sides.
+    assert!(
+        s.slot_out[5] > 0.0 && s.slot_in[5] == 0.0,
+        "{:?} {:?}",
+        s.slot_in,
+        s.slot_out
+    );
+    assert!(s.surround_change() > 0.05, "{}", s.surround_change());
+    assert_eq!(s.dynamic.len(), 3, "the Game preset's bands");
+    assert!(s.before_dynamic.iter().any(|v| *v != 0.0));
+    assert_eq!(s.before_dynamic.len(), s.after_dynamic.len());
 }

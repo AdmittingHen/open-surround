@@ -14,7 +14,9 @@ pub mod speakers;
 pub mod split;
 pub mod xtc;
 
-pub use engine::{EarFilters, Engine, EngineConfig, EqSettings, FilterBuilder, LayoutFilters};
+pub use engine::{
+    EarFilters, Engine, EngineConfig, EqSettings, FilterBuilder, LayoutFilters, StageView,
+};
 pub use params::{
     Bypass, GlobalParams, LatencyMode, LayoutField, LayoutParams, OutputMode, Placement,
     SpeakerSpot,

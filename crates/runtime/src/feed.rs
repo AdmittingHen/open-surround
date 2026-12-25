@@ -1,0 +1,477 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! One app's audio, from its capture ring to steady blocks for the mixer.
+//!
+//! Captures arrive in bursts (10 ms on Windows, often 21 ms or more under
+//! PipeWire) and on a clock that is never exactly the output's. Two things
+//! used to crackle here, with or without any processing:
+//!
+//! - the cushion of queued audio was capped below the burst size, so an
+//!   app could run dry between bursts and fade out and back in; and
+//! - clock drift was handled by dropping queued audio.
+//!
+//! Now the cushion follows the bursts the app actually delivers, and drift
+//! is absorbed by playing a touch faster or slower (at most 0.2 %, about
+//! 3 cents, far below what anyone can hear) through a band-limited
+//! interpolator. While the clocks agree it is an exact copy.
+
+use dsp_core::DEVICE_CHANNELS;
+
+const CH: usize = DEVICE_CHANNELS;
+/// Interpolator: windowed sinc, taps at offsets −(TAPS/2 − 1) ..= TAPS/2.
+const TAPS: usize = 16;
+const HIST: usize = TAPS / 2 - 1;
+const AHEAD: usize = TAPS / 2;
+const PHASES: usize = 512;
+/// Largest speed change used to follow clock drift.
+const MAX_RATIO_DEV: f64 = 0.002;
+/// Speed change per second of extra (or missing) queued audio.
+const RATIO_PER_SEC: f64 = 0.1;
+/// Blocks queued before playing, at least, and the most extra margin
+/// it grows to after running dry (on top of the burst size).
+pub(crate) const PRIME_BLOCKS: usize = 2;
+const MAX_MARGIN_BLOCKS: usize = 12;
+/// Frames faded at a start, a stop or a seam.
+const SEAM: usize = 64;
+
+/// What happened this block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Read {
+    /// Some audio of the app is in the block.
+    pub played: bool,
+    /// It ran dry (the block fades out what just played).
+    pub xrun: bool,
+    /// A pile-up of queued audio was dropped (rare: start-up, a stall).
+    pub dropped: bool,
+    /// Nothing queued and nothing playing.
+    pub idle: bool,
+}
+
+/// Polyphase windowed-sinc table, `PHASES + 1` rows of `TAPS`.
+fn table() -> Vec<f32> {
+    let beta = 8.0f64;
+    let i0 = |x: f64| {
+        // Modified Bessel function of the first kind, order 0.
+        let (mut sum, mut term) = (1.0f64, 1.0f64);
+        for k in 1..30 {
+            term *= (x / 2.0 / k as f64).powi(2);
+            sum += term;
+        }
+        sum
+    };
+    let cutoff = 0.96;
+    let mut t = vec![0.0f32; (PHASES + 1) * TAPS];
+    for p in 0..=PHASES {
+        let frac = p as f64 / PHASES as f64;
+        let mut row = [0.0f64; TAPS];
+        for (j, v) in row.iter_mut().enumerate() {
+            let x = j as f64 - HIST as f64 - frac;
+            let sinc = if x.abs() < 1e-12 {
+                1.0
+            } else {
+                (std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x) / cutoff
+            };
+            let w = (x / (TAPS as f64 / 2.0)).clamp(-1.0, 1.0);
+            *v = sinc * i0(beta * (1.0 - w * w).sqrt()) / i0(beta);
+        }
+        let sum: f64 = row.iter().sum();
+        for (j, v) in row.iter().enumerate() {
+            t[p * TAPS + j] = (v / sum) as f32;
+        }
+    }
+    // Whole-sample positions are exact copies.
+    for p in [0, PHASES] {
+        for j in 0..TAPS {
+            t[p * TAPS + j] = 0.0;
+        }
+    }
+    t[HIST] = 1.0;
+    t[PHASES * TAPS + HIST + 1] = 1.0;
+    t
+}
+
+pub(crate) struct Feed {
+    ring: rtrb::Consumer<f32>,
+    block: usize,
+    rate: f64,
+    table: Vec<f32>,
+    /// Frames being read from, interleaved; `pos` is the next output's
+    /// position in it (frames before it are history for the taps).
+    buf: Vec<f32>,
+    len: usize,
+    pos: f64,
+    ratio: f64,
+    /// Queued audio (frames), averaged over about a second.
+    fill: f64,
+    /// Frames in the ring after the last read, and the biggest burst
+    /// that arrived between two reads, this window and the last.
+    after_read: usize,
+    burst: usize,
+    burst_last: usize,
+    burst_count: usize,
+    /// Extra margin (blocks) beyond the burst, grown each time it ran dry.
+    margin: usize,
+    calm: usize,
+    primed: bool,
+    started: bool,
+    waited: usize,
+    fade_in: usize,
+    /// Last block played (to fade out from when it runs dry).
+    last: Vec<f32>,
+}
+
+impl Feed {
+    pub(crate) fn new(ring: rtrb::Consumer<f32>, block: usize, rate: u32) -> Self {
+        let cap = (4 * block + TAPS + 8) * CH;
+        let mut me = Self {
+            ring,
+            block,
+            rate: f64::from(rate.max(1)),
+            table: table(),
+            buf: vec![0.0; cap],
+            len: 0,
+            pos: 0.0,
+            ratio: 1.0,
+            fill: 0.0,
+            after_read: 0,
+            burst: 0,
+            burst_last: 0,
+            burst_count: 0,
+            margin: PRIME_BLOCKS,
+            calm: 0,
+            primed: false,
+            started: false,
+            waited: 0,
+            fade_in: SEAM,
+            last: vec![0.0; block * CH],
+        };
+        me.restart();
+        me
+    }
+
+    /// The speed it plays at now (1.0 = as captured).
+    #[cfg(test)]
+    pub(crate) fn ratio(&self) -> f64 {
+        self.ratio
+    }
+
+    /// Frames it aims to keep queued on average.
+    fn target(&self) -> usize {
+        self.margin * self.block + self.burst.max(self.burst_last) / 2
+    }
+
+    /// Frames to have queued before starting.
+    fn prime_at(&self) -> usize {
+        self.margin * self.block + self.burst.max(self.burst_last)
+    }
+
+    fn restart(&mut self) {
+        self.buf[..HIST * CH].fill(0.0);
+        self.len = HIST;
+        self.pos = HIST as f64;
+        self.fade_in = SEAM;
+    }
+
+    fn frames(&self) -> usize {
+        self.ring.slots() / CH
+    }
+
+    /// Move `n` frames from the ring to the end of `buf`.
+    fn pull(&mut self, n: usize) {
+        if let Ok(chunk) = self.ring.read_chunk(n * CH) {
+            let (x, y) = chunk.as_slices();
+            let at = self.len * CH;
+            self.buf[at..at + x.len()].copy_from_slice(x);
+            self.buf[at + x.len()..at + x.len() + y.len()].copy_from_slice(y);
+            chunk.commit_all();
+            self.len += n;
+        }
+    }
+
+    /// One block into `out` (`block` frames of 12 channels).
+    pub(crate) fn read(&mut self, out: &mut [f32]) -> Read {
+        let b = self.block;
+        let mut r = Read::default();
+        let avail = self.frames();
+
+        // How bursty the capture is: the most that arrived between reads
+        // (not counting a backlog that was there before it started, and
+        // at most 100 ms: more than that is a stall, not a burst size).
+        let arrived = if self.started {
+            avail
+                .saturating_sub(self.after_read)
+                .min((0.1 * self.rate) as usize)
+        } else {
+            0
+        };
+        self.started = true;
+        self.burst = self.burst.max(arrived);
+        self.burst_count += 1;
+        let window = (5.0 * self.rate) as usize / b.max(1);
+        if self.burst_count >= window {
+            self.burst_last = self.burst;
+            self.burst = 0;
+            self.burst_count = 0;
+        }
+
+        // A real pile-up (a stall, or audio queued while starting): drop
+        // the part beyond the limit rather than lag behind for seconds
+        // (what's left is drained by playing slightly faster).
+        let limit = self.prime_at() + 8 * b + self.burst.max(self.burst_last);
+        let mut avail = avail;
+        if avail > limit {
+            let drop = avail - limit;
+            if let Ok(c) = self.ring.read_chunk(drop * CH) {
+                c.commit_all();
+            }
+            avail = self.frames();
+            r.dropped = true;
+            self.fade_in = SEAM;
+        }
+
+        if !self.primed {
+            if avail >= self.prime_at().max(b) {
+                self.primed = true;
+                self.waited = 0;
+                self.fill = avail as f64;
+                self.ratio = 1.0;
+            } else if avail > 0 {
+                self.waited += 1;
+                // A short sound, or the end of one: play what is there
+                // once nothing more has come for a while.
+                if self.waited > self.prime_at() / b.max(1) + 2 {
+                    let n = avail.min(b);
+                    if let Ok(chunk) = self.ring.read_chunk(n * CH) {
+                        let (x, y) = chunk.as_slices();
+                        out[..x.len()].copy_from_slice(x);
+                        out[x.len()..x.len() + y.len()].copy_from_slice(y);
+                        chunk.commit_all();
+                    }
+                    out[n * CH..].fill(0.0);
+                    fade(out, 0, SEAM.min(n), true);
+                    let len = SEAM.min(n);
+                    fade(out, n - len, len, false);
+                    self.waited = 0;
+                    self.restart();
+                    self.after_read = self.frames();
+                    r.played = true;
+                    return r;
+                }
+                out.fill(0.0);
+                self.after_read = self.frames();
+                return r;
+            } else {
+                out.fill(0.0);
+                self.after_read = 0;
+                r.idle = true;
+                return r;
+            }
+        }
+
+        // Frames needed to make this block at the current speed.
+        let last = self.pos + (b - 1) as f64 * self.ratio;
+        let need_len = last.floor() as usize + AHEAD + 1;
+        let missing = need_len.saturating_sub(self.len);
+        if missing > avail {
+            // Ran dry: fade out what just played (backwards, so it joins
+            // without a jump), and give it more margin next time.
+            self.primed = false;
+            self.margin = (self.margin + 1).min(MAX_MARGIN_BLOCKS);
+            self.calm = 0;
+            for f in 0..b {
+                let w = 1.0 - (f + 1) as f32 / b as f32;
+                let src = (b - 1 - f) * CH;
+                for c in 0..CH {
+                    out[f * CH + c] = self.last[src + c] * w;
+                }
+            }
+            self.restart();
+            self.after_read = self.frames();
+            r.xrun = true;
+            r.played = true;
+            return r;
+        }
+        self.pull(missing);
+
+        // Interpolate (exact copy while the speed is exactly 1).
+        let active = self.active_channels();
+        for f in 0..b {
+            let t = self.pos + f as f64 * self.ratio;
+            let k = t.floor() as usize;
+            let frac = t - k as f64;
+            let p = frac * PHASES as f64;
+            let pi = (p.floor() as usize).min(PHASES - 1);
+            let pf = (p - pi as f64) as f32;
+            let (h0, h1) = (
+                &self.table[pi * TAPS..(pi + 1) * TAPS],
+                &self.table[(pi + 1) * TAPS..(pi + 2) * TAPS],
+            );
+            let base = (k - HIST) * CH;
+            for c in 0..CH {
+                if active & (1 << c) == 0 {
+                    out[f * CH + c] = 0.0;
+                    continue;
+                }
+                let mut acc = 0.0f32;
+                for j in 0..TAPS {
+                    let h = h0[j] + (h1[j] - h0[j]) * pf;
+                    acc += h * self.buf[base + j * CH + c];
+                }
+                out[f * CH + c] = acc;
+            }
+        }
+        if self.fade_in > 0 {
+            let n = self.fade_in.min(b);
+            fade(out, 0, n, true);
+            self.fade_in = 0;
+        }
+
+        // Advance and drop what's no longer needed for the taps.
+        self.pos += b as f64 * self.ratio;
+        let keep_from = (self.pos.floor() as usize).saturating_sub(HIST);
+        if keep_from > 0 {
+            self.buf.copy_within(keep_from * CH..self.len * CH, 0);
+            self.len -= keep_from;
+            self.pos -= keep_from as f64;
+        }
+
+        // Follow clock drift: aim the average queue at the target.
+        let queued = self.frames() as f64 + (self.len as f64 - self.pos);
+        let k = (b as f64 / self.rate).min(1.0);
+        self.fill += k * (queued - self.fill);
+        let err = (self.fill - self.target() as f64) / self.rate;
+        self.ratio = 1.0 + (err * RATIO_PER_SEC).clamp(-MAX_RATIO_DEV, MAX_RATIO_DEV);
+
+        // After a long calm stretch, give back extra margin.
+        self.calm += 1;
+        if self.calm as f64 * b as f64 > 30.0 * self.rate && self.margin > PRIME_BLOCKS {
+            self.margin -= 1;
+            self.calm = 0;
+        }
+        self.last.copy_from_slice(out);
+        self.after_read = self.frames();
+        r.played = true;
+        r
+    }
+
+    /// Channels with any sound in the frames being read from.
+    fn active_channels(&self) -> u32 {
+        let mut m = 0u32;
+        for frame in self.buf[..self.len * CH].as_chunks::<CH>().0 {
+            for (c, v) in frame.iter().enumerate() {
+                if *v != 0.0 {
+                    m |= 1 << c;
+                }
+            }
+        }
+        m
+    }
+}
+
+/// Fade `len` frames from `start`: in (0 → 1) or out (1 → 0).
+fn fade(out: &mut [f32], start: usize, len: usize, fade_in: bool) {
+    for f in 0..len {
+        let w = (f + 1) as f32 / (len + 1) as f32;
+        let w = if fade_in { w } else { 1.0 - w };
+        for c in 0..CH {
+            out[(start + f) * CH + c] *= w;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const B: usize = 128;
+    const SR: u32 = 48_000;
+
+    /// Feeds a tone in `chunk`-frame bursts at `speed` × the output clock
+    /// for `secs`, reading a block per output tick. Returns the left channel
+    /// played and what happened.
+    fn simulate(chunk: usize, speed: f64, secs: f64) -> (Vec<f32>, usize, usize, Feed) {
+        let (mut p, c) = rtrb::RingBuffer::<f32>::new(SR as usize * CH);
+        let mut feed = Feed::new(c, B, SR);
+        let blocks = (secs * f64::from(SR) / B as f64) as usize;
+        let mut produced = 0usize;
+        let mut owed = 0.0f64;
+        let mut out = vec![0.0f32; B * CH];
+        let mut left = Vec::new();
+        let (mut xruns, mut drops) = (0, 0);
+        for _ in 0..blocks {
+            owed += B as f64 * speed;
+            while owed >= chunk as f64 {
+                for _ in 0..chunk {
+                    let v = (produced as f64 * 0.05).sin() as f32 * 0.5;
+                    for ch in 0..CH {
+                        let _ = p.push(if ch < 2 { v } else { 0.0 });
+                    }
+                    produced += 1;
+                }
+                owed -= chunk as f64;
+            }
+            let r = feed.read(&mut out);
+            xruns += usize::from(r.xrun);
+            drops += usize::from(r.dropped);
+            left.extend(out.iter().step_by(CH).copied());
+        }
+        (left, xruns, drops, feed)
+    }
+
+    /// Largest jump in the second difference (a click shows as a spike).
+    fn worst_bend(x: &[f32]) -> f32 {
+        x.windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn bursty_captures_play_without_running_dry() {
+        // 21 ms bursts (PipeWire's usual 1024 frames) and 10 ms (Windows).
+        for chunk in [1024, 480, 128] {
+            let (left, xruns, drops, _) = simulate(chunk, 1.0, 20.0);
+            // The first start-up can run dry once while it learns the
+            // burst size; never again after that.
+            assert!(xruns <= 1, "{chunk}-frame bursts: ran dry {xruns} times");
+            assert_eq!(drops, 0, "{chunk}-frame bursts: dropped audio");
+            let settled = &left[left.len() / 2..];
+            // A 0.5-amplitude sine at 0.05 rad/sample bends at most 0.00125.
+            assert!(
+                worst_bend(settled) < 0.002,
+                "{chunk}: click {}",
+                worst_bend(settled)
+            );
+        }
+    }
+
+    #[test]
+    fn clock_drift_is_followed_without_dropping_or_running_dry() {
+        // ±0.05 %: two devices on separate clocks drift by about this much.
+        for speed in [1.0005, 0.9995] {
+            let (left, xruns, drops, feed) = simulate(480, speed, 60.0);
+            assert!(xruns <= 1, "speed {speed}: ran dry {xruns} times");
+            assert_eq!(drops, 0, "speed {speed}: dropped audio");
+            assert!(
+                (feed.ratio() - speed).abs() < 2e-4,
+                "speed {speed}: plays at {}",
+                feed.ratio()
+            );
+            let settled = &left[left.len() / 2..];
+            assert!(
+                worst_bend(settled) < 0.002,
+                "speed {speed}: click {}",
+                worst_bend(settled)
+            );
+        }
+    }
+
+    #[test]
+    fn steady_clocks_give_an_exact_copy() {
+        let (left, _, _, feed) = simulate(B, 1.0, 5.0);
+        assert!((feed.ratio() - 1.0).abs() < 1e-3);
+        // Same signal, delayed: check it is still a clean sine of the same
+        // amplitude (no interpolation loss).
+        let tail = &left[left.len() - 4800..];
+        let peak = tail.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!((peak - 0.5).abs() < 0.01, "level kept: {peak}");
+    }
+}

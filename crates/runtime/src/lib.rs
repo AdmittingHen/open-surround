@@ -14,12 +14,15 @@
 //! be dropped elsewhere.
 
 pub mod backend;
+mod feed;
 pub mod host;
+pub mod insight;
 pub mod multi;
 pub mod status;
 
 pub use backend::{Backend, BackendError, NullBackend, TestBackend};
 pub use host::{Controller, Host, HostConfig};
+pub use insight::{Insight, InsightSnapshot};
 pub use multi::{
     AppKey, AppMeter, AppStatus, EngineBuilder, MAX_APPS, Mix, MultiConfig, MultiController,
     MultiHost,

@@ -143,6 +143,24 @@ pub fn layout_index(layout: Layout) -> usize {
         .expect("every layout is in Layout::ALL")
 }
 
+/// What the stages did in the last block, for an app's info view. Filled
+/// only while that view is open (see [`Engine::set_inspect`]).
+#[derive(Debug, Clone, Default)]
+pub struct StageView {
+    pub on: bool,
+    /// Mean square of each slot's sound as it came in, and as surround sent
+    /// it to the virtual speakers (same order as [`crate::speakers::SLOT_CHANNELS`]).
+    pub slot_in: [f32; SLOTS],
+    pub slot_out: [f32; SLOTS],
+    /// The surround path ran (not bypassed).
+    pub surround: bool,
+    /// Placed at a side screen.
+    pub placed: bool,
+    /// The output (mono mix) just before and just after the dynamic EQ.
+    pub pre_dynamic: Vec<f32>,
+    pub post_dynamic: Vec<f32>,
+}
+
 pub struct Engine {
     cfg: EngineConfig,
     block: usize,
@@ -188,6 +206,7 @@ pub struct Engine {
     /// Stages this app skips.
     bypass: crate::params::Bypass,
     placed_filters: Option<[EarFilters; 2]>,
+    view: StageView,
 }
 
 impl std::fmt::Debug for Engine {
@@ -243,6 +262,11 @@ impl Engine {
             placement: None,
             bypass: crate::params::Bypass::default(),
             placed_filters: None,
+            view: StageView {
+                pre_dynamic: vec![0.0; block],
+                post_dynamic: vec![0.0; block],
+                ..StageView::default()
+            },
             global,
             cfg,
         };
@@ -471,6 +495,57 @@ impl Engine {
         self.dynamic.band_gains_db()
     }
 
+    /// Centre frequency of each dynamic EQ band (same order as the gains).
+    pub fn dynamic_band_freqs(&self) -> impl Iterator<Item = f32> + '_ {
+        self.dynamic.band_freqs()
+    }
+
+    /// Collect [`StageView`] figures each block (an app's info view is
+    /// open). Costs a few sums per block; off by default.
+    pub fn set_inspect(&mut self, on: bool) {
+        self.view.on = on;
+    }
+
+    /// What the stages did in the last block (see [`Engine::set_inspect`]).
+    pub fn stage_view(&self) -> &StageView {
+        &self.view
+    }
+
+    /// The figures for surround, after the slots were filled.
+    fn view_slots(&mut self, surround: bool) {
+        if !self.view.on {
+            return;
+        }
+        let b = self.block.max(1) as f32;
+        let ms = |x: &[f32]| x.iter().map(|s| s * s).sum::<f32>() / b;
+        for (slot, ch) in crate::speakers::SLOT_CHANNELS.iter().enumerate() {
+            self.view.slot_in[slot] = ms(&self.inputs[*ch as usize]);
+            self.view.slot_out[slot] = if surround {
+                ms(&self.feeds[slot])
+            } else {
+                self.view.slot_in[slot]
+            };
+        }
+        self.view.surround = surround;
+        self.view.placed = self.placement.is_some();
+    }
+
+    /// The output as one mono signal into `which` of the view.
+    fn view_mono(&mut self, output: &[f32], post: bool) {
+        if !self.view.on {
+            return;
+        }
+        let n = self.output_channels().max(1);
+        let dst = if post {
+            &mut self.view.post_dynamic
+        } else {
+            &mut self.view.pre_dynamic
+        };
+        for (d, frame) in dst.iter_mut().zip(output.chunks_exact(n)) {
+            *d = frame.iter().sum::<f32>() / n as f32;
+        }
+    }
+
     fn apply_global(&mut self) {
         self.room.set_size(self.global.room_size);
         self.xtc
@@ -640,6 +715,7 @@ impl Engine {
         }
 
         let rendered = !(self.bypass.surround && self.placement.is_none());
+        self.view_slots(rendered);
         match self.global.output_mode {
             _ if !rendered => {}
             OutputMode::Headphones | OutputMode::StereoSpeakers => {
@@ -672,9 +748,11 @@ impl Engine {
         if !self.bypass.eq {
             self.user_eq.process(output);
         }
+        self.view_mono(output, false);
         if !self.bypass.dynamic {
             self.dynamic.process(output);
         }
+        self.view_mono(output, true);
         self.limiter.process_interleaved(output);
     }
 

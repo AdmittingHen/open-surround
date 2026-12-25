@@ -362,8 +362,9 @@ fn audio_thread(
     let oc = engine.output_channels();
     let sr = engine.sample_rate();
     let mut input = vec![0.0f32; b * DEVICE_CHANNELS];
-    // One spare frame for drift correction (duplicate a frame).
+    // One spare frame for drift correction, and room to reshape a block.
     let mut output = vec![0.0f32; (b + 1) * oc];
+    let mut stretched = vec![0.0f32; (b + 1) * oc];
     let mut enabled = cfg.enabled;
     let mut last_active = layout_detect::ChannelSet::EMPTY;
     let target = cfg.target_queue_blocks * b;
@@ -470,13 +471,14 @@ fn audio_thread(
                     // At most ~100 ms of skipping per episode.
                     skip_blocks = ((low - target) / b).min(window);
                     since_catch_up = 0;
-                } else if frames != 0 && low > target {
-                    frames = b - 1;
-                    status.add_adjustment();
-                } else if frames != 0 && low < b / 4 {
-                    let (head, tail) = output.split_at_mut(b * oc);
-                    tail[..oc].copy_from_slice(&head[(b - 1) * oc..]);
-                    frames = b + 1;
+                } else if frames != 0 && (low > target || low < b / 4) {
+                    // One frame fewer or more, spread smoothly over the
+                    // whole block (dropping or repeating a single frame
+                    // is a tiny click, and steady drift makes them a
+                    // constant faint crackle).
+                    frames = if low > target { b - 1 } else { b + 1 };
+                    reshape(&output[..b * oc], oc, &mut stretched[..frames * oc]);
+                    output[..frames * oc].copy_from_slice(&stretched[..frames * oc]);
                     status.add_adjustment();
                 }
             }
@@ -507,6 +509,35 @@ fn audio_thread(
 }
 
 /// Processing off: front pair (plus centre) straight through.
+/// Resample one block of `oc`-channel frames to the length of `out`
+/// (a frame more or fewer), keeping its first and last frames exactly, so
+/// it joins the blocks either side without a step. Catmull-Rom between
+/// frames; the speed change is under 1 % for one block (inaudible).
+fn reshape(input: &[f32], oc: usize, out: &mut [f32]) {
+    let n_in = input.len() / oc;
+    let n_out = out.len() / oc;
+    if n_in < 2 || n_out < 2 {
+        out.copy_from_slice(&input[..out.len()]);
+        return;
+    }
+    let at = |f: isize, c: usize| input[(f.clamp(0, n_in as isize - 1) as usize) * oc + c];
+    let step = (n_in - 1) as f32 / (n_out - 1) as f32;
+    for i in 0..n_out {
+        let t = i as f32 * step;
+        let k = (t.floor() as isize).min(n_in as isize - 1);
+        let x = t - k as f32;
+        for c in 0..oc {
+            let (p0, p1, p2, p3) = (at(k - 1, c), at(k, c), at(k + 1, c), at(k + 2, c));
+            out[i * oc + c] = p1
+                + 0.5
+                    * x
+                    * (p2 - p0
+                        + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
+                            + x * (3.0 * (p1 - p2) + p3 - p0)));
+        }
+    }
+}
+
 fn bypass(input: &[f32], out: &mut [f32], oc: usize) {
     let frames = input.len() / DEVICE_CHANNELS;
     out.iter_mut().for_each(|s| *s = 0.0);
@@ -516,6 +547,34 @@ fn bypass(input: &[f32], out: &mut [f32], oc: usize) {
         out[f * oc] = i[0] + c;
         if oc > 1 {
             out[f * oc + 1] = i[1] + c;
+        }
+    }
+}
+
+#[cfg(test)]
+mod reshape_tests {
+    use super::reshape;
+
+    #[test]
+    fn a_reshaped_block_joins_its_neighbours_smoothly() {
+        // A sine across three blocks with the middle one a frame shorter
+        // or longer: no step where they join.
+        for extra in [-1isize, 1] {
+            let b = 128usize;
+            let sig = |i: f32| (i * 0.05).sin();
+            let block: Vec<f32> = (0..b).map(|i| sig((b + i) as f32)).collect();
+            let mut out = vec![0.0; (b as isize + extra) as usize];
+            reshape(&block, 1, &mut out);
+            let mut joined: Vec<f32> = (0..b).map(|i| sig(i as f32)).collect();
+            joined.extend(&out);
+            joined.extend((0..b).map(|i| sig((2 * b + i) as f32)));
+            let worst = joined
+                .windows(3)
+                .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+                .fold(0.0f32, f32::max);
+            // The sine itself bends at most 0.0025 per frame; dropping a
+            // raw frame instead would bend about 0.05.
+            assert!(worst < 0.004, "bend of {worst} with {extra:+} frame");
         }
     }
 }
