@@ -198,15 +198,27 @@ fn hold_keeps_layout_through_quiet_surrounds() {
     let mut d = detector();
     run(&mut d, &signal(&bed, 1.0, &[]));
     let fronts = [FrontLeft, FrontRight, FrontCenter];
+    let r = run(&mut d, &signal(&fronts, 4.0, &[]));
     assert_eq!(
-        run(&mut d, &signal(&fronts, 2.0, &[])).layout,
+        r.layout,
         Some(Layout::Surround51),
-        "within the 3 s hold"
+        "the layout holds longer"
+    );
+    assert!(
+        !r.active.contains(SideLeft),
+        "the channel shows as quiet after 3 s"
+    );
+    // A pause doesn't count towards dropping it.
+    run(&mut d, &signal(&[], 30.0, &[]));
+    assert_eq!(
+        run(&mut d, &signal(&fronts, 8.0, &[])).layout,
+        Some(Layout::Surround51),
+        "12 s of sound without the sides: still held"
     );
     assert_eq!(
-        run(&mut d, &signal(&fronts, 2.0, &[])).layout,
+        run(&mut d, &signal(&fronts, 4.0, &[])).layout,
         Some(Layout::Surround30),
-        "after the hold expires"
+        "dropped after 15 s of sound without the sides"
     );
 }
 

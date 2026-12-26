@@ -207,7 +207,24 @@ pub struct Engine {
     bypass: crate::params::Bypass,
     placed_filters: Option<[EarFilters; 2]>,
     view: StageView,
+    /// Layout changes crossfade: the interpreter and convolution history
+    /// that rendered the previous layout keep running on it for
+    /// `layout_fade` more blocks, and the two are blended. (Switching
+    /// at once changed the whole treatment between two samples.)
+    rendered_layout: Option<Layout>,
+    old_layout: Layout,
+    layout_fade: usize,
+    layout_fade_total: usize,
+    old_interpreter: Interpreter,
+    old_history: Vec<InputHistory>,
+    old_silent: [usize; SLOTS],
+    old_feeds: [Vec<f32>; SLOTS],
+    old_lfe: Vec<f32>,
+    old_ears: [Vec<f32>; 2],
 }
+
+/// How long a layout change crossfades (seconds).
+const LAYOUT_FADE_SECS: f32 = 0.04;
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -267,6 +284,16 @@ impl Engine {
                 post_dynamic: vec![0.0; block],
                 ..StageView::default()
             },
+            rendered_layout: None,
+            old_layout: Layout::Stereo,
+            layout_fade: 0,
+            layout_fade_total: 0,
+            old_interpreter: Interpreter::new(sr),
+            old_history: Vec::new(),
+            old_silent: [usize::MAX / 2; SLOTS],
+            old_feeds: std::array::from_fn(|_| vec![0.0; block]),
+            old_lfe: vec![0.0; block],
+            old_ears: [vec![0.0; block], vec![0.0; block]],
             global,
             cfg,
         };
@@ -580,6 +607,11 @@ impl Engine {
         self.stopped = None;
         self.mono_route = false;
         self.route_fade = 0;
+        self.rendered_layout = None;
+        self.layout_fade = 0;
+        self.old_interpreter.reset();
+        self.old_history.iter_mut().for_each(InputHistory::reset);
+        self.old_silent = [usize::MAX / 2; SLOTS];
     }
 
     fn ensure_histories(&mut self) {
@@ -589,6 +621,52 @@ impl Engine {
                 .collect();
             self.silent_blocks = [usize::MAX / 2; SLOTS];
         }
+        if self.old_history.is_empty() {
+            self.old_history = (0..SLOTS)
+                .map(|_| InputHistory::new(&self.plan, MAX_PARTITIONS))
+                .collect();
+            self.old_silent = [usize::MAX / 2; SLOTS];
+        }
+    }
+
+    /// Swap the running interpreter/history with the spare one (and the
+    /// scratch they write), so the same code renders either.
+    fn swap_pass(&mut self) {
+        std::mem::swap(&mut self.interpreter, &mut self.old_interpreter);
+        std::mem::swap(&mut self.history, &mut self.old_history);
+        std::mem::swap(&mut self.silent_blocks, &mut self.old_silent);
+        std::mem::swap(&mut self.feeds, &mut self.old_feeds);
+        std::mem::swap(&mut self.lfe, &mut self.old_lfe);
+        std::mem::swap(&mut self.ears, &mut self.old_ears);
+    }
+
+    /// A new layout is to be rendered: the pass that rendered the last one
+    /// carries on with it while the new one fades in.
+    fn note_layout(&mut self, layout: Layout) {
+        if self.rendered_layout == Some(layout) {
+            return;
+        }
+        if let Some(prev) = self.rendered_layout {
+            // The running pass becomes the outgoing one; the spare starts
+            // clean for the new layout.
+            self.swap_pass();
+            self.interpreter.reset();
+            self.history.iter_mut().for_each(InputHistory::reset);
+            self.silent_blocks = [usize::MAX / 2; SLOTS];
+            self.old_layout = prev;
+            let blocks = (LAYOUT_FADE_SECS * self.cfg.sample_rate / self.block.max(1) as f32).ceil()
+                as usize;
+            self.layout_fade = blocks.max(1);
+            self.layout_fade_total = self.layout_fade;
+        }
+        self.rendered_layout = Some(layout);
+    }
+
+    /// Fade weights (new layout) at the start and end of this block.
+    fn fade_span(&self) -> (f32, f32) {
+        let t = self.layout_fade_total.max(1) as f32;
+        let done = (self.layout_fade_total - self.layout_fade) as f32;
+        (done / t, (done + 1.0) / t)
     }
 
     /// Process one block: `input` is interleaved 12-channel audio
@@ -694,24 +772,23 @@ impl Engine {
             }
             self.lfe.iter_mut().for_each(|s| *s = 0.0);
         } else {
-            let lp = self.layout_params[layout_index(layout)];
-            self.interpreter.process(
-                layout,
-                &lp,
-                &self.global,
-                &self.inputs,
-                &mut self.feeds,
-                &mut self.lfe,
-            );
-            // Virtual speakers moved nearer or farther by hand.
-            for (feed, level) in self.feeds.iter_mut().zip(crate::speakers::levels(&lp)) {
-                if (level - 1.0).abs() > 1e-4 {
-                    feed.iter_mut().for_each(|s| *s *= level);
-                }
+            self.note_layout(layout);
+            self.interpret(layout);
+            if self.layout_fade > 0 {
+                self.swap_pass();
+                self.interpret(self.old_layout);
+                self.swap_pass();
             }
             // Real speakers: where each slot should sound from.
+            let lp = self.layout_params[layout_index(layout)];
             self.speaker_out
                 .set_targets(crate::speakers::speaker_targets(&lp));
+        }
+        let fading = self.layout_fade > 0
+            && !(self.bypass.surround && self.placement.is_none())
+            && self.placement.is_none();
+        if !fading {
+            self.layout_fade = 0;
         }
 
         let rendered = !(self.bypass.surround && self.placement.is_none());
@@ -719,7 +796,14 @@ impl Engine {
         match self.global.output_mode {
             _ if !rendered => {}
             OutputMode::Headphones | OutputMode::StereoSpeakers => {
-                self.render_binaural(layout);
+                self.convolve(layout);
+                if fading {
+                    self.swap_pass();
+                    self.convolve(self.old_layout);
+                    self.swap_pass();
+                    self.blend_old(true);
+                }
+                self.render_binaural();
                 let [l, r] = &mut self.ears;
                 if self.global.output_mode == OutputMode::StereoSpeakers {
                     self.xtc.process(l, r);
@@ -732,6 +816,9 @@ impl Engine {
                 }
             }
             OutputMode::SurroundSpeakers => {
+                if fading {
+                    self.blend_old(false);
+                }
                 self.speaker_out.process(&self.feeds, &self.lfe, output);
                 let (to, k) = self.out_gain_target();
                 let n = output.len() / b.max(1);
@@ -787,10 +874,56 @@ impl Engine {
         }
     }
 
-    fn render_binaural(&mut self, layout: Layout) {
+    /// Interpret the input for `layout` into `feeds`/`lfe`.
+    fn interpret(&mut self, layout: Layout) {
+        let lp = self.layout_params[layout_index(layout)];
+        self.interpreter.process(
+            layout,
+            &lp,
+            &self.global,
+            &self.inputs,
+            &mut self.feeds,
+            &mut self.lfe,
+        );
+        // Virtual speakers moved nearer or farther by hand.
+        for (feed, level) in self.feeds.iter_mut().zip(crate::speakers::levels(&lp)) {
+            if (level - 1.0).abs() > 1e-4 {
+                feed.iter_mut().for_each(|s| *s *= level);
+            }
+        }
+    }
+
+    /// Mix the outgoing layout's feeds (and ears) into the new one's,
+    /// sample by sample along the fade, and count the block down.
+    fn blend_old(&mut self, ears: bool) {
         let b = self.block;
+        let (w0, w1) = self.fade_span();
+        let w = |s: usize| w0 + (w1 - w0) * (s as f32 + 1.0) / b as f32;
+        for (new, old) in self.feeds.iter_mut().zip(&self.old_feeds) {
+            for (s, (n, o)) in new.iter_mut().zip(old).enumerate() {
+                let k = w(s);
+                *n = *n * k + *o * (1.0 - k);
+            }
+        }
+        for (s, (n, o)) in self.lfe.iter_mut().zip(&self.old_lfe).enumerate() {
+            let k = w(s);
+            *n = *n * k + *o * (1.0 - k);
+        }
+        if ears {
+            for (new, old) in self.ears.iter_mut().zip(&self.old_ears) {
+                for (s, (n, o)) in new.iter_mut().zip(old).enumerate() {
+                    let k = w(s);
+                    *n = *n * k + *o * (1.0 - k);
+                }
+            }
+        }
+        self.layout_fade -= 1;
+    }
+
+    /// Feeds through the ear filters of `layout` into `ears` (direct sound
+    /// only; the room and the rest follow in `render_binaural`).
+    fn convolve(&mut self, layout: Layout) {
         let idx = layout_index(layout);
-        let g = self.global;
 
         for slot in 0..SLOTS {
             let feed = &self.feeds[slot];
@@ -815,6 +948,11 @@ impl Engine {
             ear.iter_mut().for_each(|s| *s = 0.0);
             acc.finish_add(ear);
         }
+    }
+
+    fn render_binaural(&mut self) {
+        let b = self.block;
+        let g = self.global;
 
         // Distance: further away = quieter direct sound, relatively more room.
         let dist = g.virtual_distance_m;

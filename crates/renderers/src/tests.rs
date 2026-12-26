@@ -1048,3 +1048,37 @@ fn voices_come_through_without_pops() {
         }
     }
 }
+
+#[test]
+fn a_layout_change_crossfades_without_a_click() {
+    // A steady stereo tone; after 2 s a second tone appears on the sides
+    // (at its own pitch: a same-pitch sine is an exact mix of the fronts,
+    // which counts as system upmixing), so the layout goes from stereo to
+    // a surround bed.
+    let frames = 48_000 * 4;
+    let w = std::f32::consts::TAU * 220.0 / SR;
+    let mut input = vec![0.0f32; frames * DEVICE_CHANNELS];
+    for f in 0..frames {
+        let t = w * f as f32;
+        input[f * DEVICE_CHANNELS] = 0.3 * t.sin();
+        input[f * DEVICE_CHANNELS + 1] = 0.3 * (t + 0.4).sin();
+        if f >= 96_000 {
+            // Fades in over 10 ms itself, so any click is the engine's.
+            let g = ((f - 96_000) as f32 / 480.0).min(1.0) * 0.2;
+            let u = 1.5 * t;
+            input[f * DEVICE_CHANNELS + Channel::SideLeft as usize] = g * (u + 0.9).sin();
+            input[f * DEVICE_CHANNELS + Channel::SideRight as usize] = g * (u + 1.3).sin();
+        }
+    }
+    let mut e = engine(dry());
+    let (out, det) = run(&mut e, &input);
+    assert_ne!(det.layout, Some(Layout::Stereo), "it did change layout");
+    let left = channel(&out, 2, 0);
+    let steady = max_bend(&left[48_000..90_000]).max(max_bend(&left[150_000..]));
+    // Around the change (the sides start at 2 s; output is a little later).
+    let change = max_bend(&left[95_000..110_000]);
+    assert!(
+        change < steady * 1.5,
+        "bend {change} at the layout change vs {steady} when steady"
+    );
+}

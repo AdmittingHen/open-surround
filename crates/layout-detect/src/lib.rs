@@ -258,6 +258,13 @@ pub struct DetectorConfig {
     pub active_threshold_dbfs: f32,
     /// How long a channel counts as active after it last carried signal.
     pub hold_secs: f32,
+    /// How long a channel keeps the detected layout after it last carried
+    /// signal: a layout is taken up at once but only dropped after this
+    /// long without the channel, so a game that uses a side channel now
+    /// and then isn't switched back and forth between layouts (each
+    /// switch changes how the sound is treated). Only time with sound
+    /// counts; silence and pauses don't wear it down.
+    pub layout_hold_secs: f32,
     /// Mono-like content must last this long before the error shows.
     pub mono_trigger_secs: f32,
     /// Real stereo/multichannel must last this long before the error clears.
@@ -280,6 +287,7 @@ impl Default for DetectorConfig {
         Self {
             active_threshold_dbfs: -60.0,
             hold_secs: 3.0,
+            layout_hold_secs: 15.0,
             mono_trigger_secs: 2.0,
             mono_clear_secs: 1.0,
             dual_mono_db: 80.0,
@@ -413,16 +421,25 @@ impl LayoutDetector {
             let ms = (sum_sq[i] / frames as f64) as f32;
             if ms > self.active_ms && !derived(i) {
                 active_now = active_now.with(*ch);
+            }
+        }
+        // Time only passes while something plays: pauses keep the layout.
+        for (i, ch) in Channel::ALL.iter().enumerate() {
+            if active_now.contains(*ch) {
                 self.since_active[i] = 0.0;
-            } else {
+            } else if !active_now.is_empty() {
                 self.since_active[i] += dt;
             }
         }
 
         let mut active = ChannelSet::EMPTY;
+        let mut layout_active = ChannelSet::EMPTY;
         for (i, ch) in Channel::ALL.iter().enumerate() {
             if self.since_active[i] <= self.cfg.hold_secs {
                 active = active.with(*ch);
+            }
+            if self.since_active[i] <= self.cfg.layout_hold_secs.max(self.cfg.hold_secs) {
+                layout_active = layout_active.with(*ch);
             }
         }
 
@@ -456,7 +473,7 @@ impl LayoutDetector {
             }
         }
 
-        let (layout, nonstandard) = match snap_to_layout(active) {
+        let (layout, nonstandard) = match snap_to_layout(layout_active) {
             None => (self.last.layout, self.last.nonstandard),
             Some((layout, _, exact)) => {
                 let layout = if layout == Layout::Surround71
