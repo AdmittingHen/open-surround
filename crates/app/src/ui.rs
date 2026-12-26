@@ -185,15 +185,43 @@ fn banners(app: &App) -> Vec<Element<'_, Message>> {
     }
     if app.per_app {
         // (The whole-output notices below are for one-stream modes.)
+    } else if app.status.mono && app.settings.global.process_mono {
+        out.push(banner(
+            AMBER,
+            row![
+                column![
+                    text("Mono audio: playing with full surround anyway").size(16),
+                    text(MONO_PROCESSED_DETAIL).size(13),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text("Pass mono through untouched"))
+                    .style(button::secondary)
+                    .on_press(Message::ProcessMono(false)),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center)
+            .into(),
+        ));
     } else if app.status.mono {
         out.push(banner(
             Color::from_rgb8(0x8b, 0x1e, 0x1e),
-            column![
-                text("Mono audio isn't supported.").size(16),
-                text("Play stereo or multichannel content. Audio is passing through unprocessed.")
+            row![
+                column![
+                    text("Mono audio isn't supported.").size(16),
+                    text(
+                        "Play stereo or multichannel content. Audio is passing through unprocessed."
+                    )
                     .size(13),
+                ]
+                .spacing(4)
+                .width(Length::Fill),
+                button(text("Use full surround for mono"))
+                    .style(button::secondary)
+                    .on_press(Message::ProcessMono(true)),
             ]
-            .spacing(4)
+            .spacing(12)
+            .align_y(Alignment::Center)
             .into(),
         ));
     } else if app.status.nonstandard && !app.nonstandard_dismissed {
@@ -304,6 +332,10 @@ pub fn issue_text(app: &App, r: &crate::mixer::MixerRow, issue: AppIssue) -> (St
                 }
             ),
         ),
+        AppIssue::MonoProcessed => (
+            format!("{name} is playing mono with full surround"),
+            MONO_PROCESSED_DETAIL.to_owned(),
+        ),
         AppIssue::Nonstandard => (
             format!("{name}: unsupported channel layout"),
             format!("Playing as {layout}. Quality may be reduced."),
@@ -315,10 +347,12 @@ pub fn issue_text(app: &App, r: &crate::mixer::MixerRow, issue: AppIssue) -> (St
     }
 }
 
+const MONO_PROCESSED_DETAIL: &str = "Mono has no direction information, so surround can only place it in front of you and may sound less natural. You asked for this in Surround → Global.";
+
 fn issue_color(issue: AppIssue) -> Color {
     match issue {
         AppIssue::CaptureFailed | AppIssue::Mono => RED,
-        AppIssue::PassthroughImprovable | AppIssue::Nonstandard => AMBER,
+        AppIssue::PassthroughImprovable | AppIssue::Nonstandard | AppIssue::MonoProcessed => AMBER,
         AppIssue::Stopped => GREY,
     }
 }
@@ -352,9 +386,21 @@ fn app_banner<'a>(
         }
         AppIssue::Mono => {
             row = row.push(
+                button(text("Use full surround for mono"))
+                    .style(button::secondary)
+                    .on_press(Message::ProcessMono(true)),
+            );
+            row = row.push(
                 button(text("Use pass-through"))
                     .style(button::secondary)
                     .on_press(Message::MixPassthrough(id.clone(), true)),
+            );
+        }
+        AppIssue::MonoProcessed => {
+            row = row.push(
+                button(text("Pass mono through untouched"))
+                    .style(button::secondary)
+                    .on_press(Message::ProcessMono(false)),
             );
         }
         AppIssue::CaptureFailed | AppIssue::Stopped => {}
@@ -608,6 +654,20 @@ fn surround(app: &App) -> Element<'_, Message> {
             move |v| Message::Global(f, v),
         ));
     }
+    globals = globals.push(
+        column![
+            toggler(app.settings.global.process_mono)
+                .label("Give mono audio the full surround treatment")
+                .on_toggle(Message::ProcessMono),
+            text(
+                "Off: mono plays untouched (it has no direction to work from). \
+                 On: it plays centred through surround, room, EQ and dynamic EQ, \
+                 with a notice while mono plays. Applies to all apps."
+            )
+            .size(12),
+        ]
+        .spacing(4),
+    );
     globals = globals.push(
         row![
             button(text("Reset the global sliders"))
@@ -1252,6 +1312,7 @@ fn mixer(app: &App) -> Element<'_, Message> {
             let short = match i {
                 AppIssue::CaptureFailed => "Can't pick up its sound",
                 AppIssue::Mono => "Mono audio isn't supported",
+                AppIssue::MonoProcessed => "Mono, playing with full surround",
                 AppIssue::PassthroughImprovable => "Would sound better without pass-through",
                 AppIssue::Nonstandard => "Unsupported channel layout",
                 AppIssue::Stopped => "Stopped until its format changes",

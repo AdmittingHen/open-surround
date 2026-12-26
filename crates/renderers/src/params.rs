@@ -56,6 +56,11 @@ pub struct GlobalParams {
     pub bass_crossover_hz: f32,
     /// 0..1 headphone crossfeed.
     pub crossfeed: f32,
+    /// Mono gets the full surround treatment too (it plays from both front
+    /// speakers, through room, EQ and dynamic EQ) instead of passing
+    /// through untouched. Off by default: mono has no placement to work
+    /// from, so the app shows a notice while mono plays this way.
+    pub process_mono: bool,
     pub output_gain_db: f32,
     pub output_mode: OutputMode,
     /// Stereo-speaker mode: each speaker's angle from centre (degrees).
@@ -137,6 +142,7 @@ impl Default for GlobalParams {
             height_strength: 1.0,
             bass_crossover_hz: 80.0,
             crossfeed: 0.0,
+            process_mono: false,
             output_gain_db: 0.0,
             output_mode: OutputMode::Headphones,
             speaker_angle_deg: 30.0,

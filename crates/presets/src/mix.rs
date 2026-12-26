@@ -430,6 +430,8 @@ impl Settings {
             s.global.speaker_delay_ms = keep.speaker_delay_ms;
             s.global.bass_crossover_hz = keep.bass_crossover_hz;
             s.global.virtualize_missing = keep.virtualize_missing;
+            // Whether mono gets surround is one choice for all apps.
+            s.global.process_mono = keep.process_mono;
             s.layouts.clone_from(&p.layouts);
             s.active_eq_slot = p.eq_slot.filter(|i| *i < s.eq_slots.len());
             s.manual_preset = p.dynamic;

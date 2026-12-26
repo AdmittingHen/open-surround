@@ -930,3 +930,30 @@ fn app_info() {
     let _ = app.update(Message::AppInfo(None));
     assert!(app.info.is_none());
 }
+
+#[test]
+fn mono_with_full_surround_shows_a_yellow_notice() {
+    use open_surround::{AppIssue, app_issues};
+    let mut app = rich_app();
+    app.per_app = true;
+    app.mixer_rows = vec![MixerRow {
+        id: "radio".into(),
+        name: "Radio".into(),
+        playing: true,
+        peak: 0.3,
+        layout: Some(Layout::Stereo),
+        mono: true,
+        ..MixerRow::default()
+    }];
+    assert_eq!(app_issues(&app)[0].1, AppIssue::Mono);
+    let _ = app.update(Message::ProcessMono(true));
+    assert!(app.settings.global.process_mono);
+    assert_eq!(app_issues(&app)[0].1, AppIssue::MonoProcessed);
+    capture(&app, "mono_processed_notice");
+    // Only while mono plays.
+    app.mixer_rows[0].mono = false;
+    assert!(app_issues(&app).is_empty());
+    // It is one choice for every app, whichever profile it uses.
+    let eff = app.settings.with_profile(app.settings.profiles.first());
+    assert!(eff.global.process_mono);
+}

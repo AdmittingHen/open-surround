@@ -704,8 +704,19 @@ impl Engine {
 
         // Mono isn't interpreted as surround: it passes through untouched,
         // unless it plays on a side screen, where it is placed there like
-        // any other app (both channels carry it).
-        let mono_route = det.mono && self.placement.is_none();
+        // any other app (both channels carry it), or the user asked for
+        // mono to get the full treatment: then it plays from both front
+        // channels into the surround path.
+        let spread = det.mono && self.global.process_mono && self.placement.is_none();
+        if spread {
+            self.spread_mono(det.active);
+        }
+        let layout = if spread {
+            Layout::Stereo
+        } else {
+            det.layout.unwrap_or(Layout::Stereo)
+        };
+        let mono_route = det.mono && self.placement.is_none() && !self.global.process_mono;
         if mono_route != self.mono_route {
             // Switching between surround and untouched mono: crossfade
             // (reversing one already under way) instead of jumping.
@@ -718,15 +729,15 @@ impl Engine {
                 // a switch back to it starts warm instead of from silence.
                 let mut alt = std::mem::take(&mut self.alt);
                 let n = output.len();
-                self.render(det.layout.unwrap_or(Layout::Stereo), &mut alt[..n]);
+                self.render(layout, &mut alt[..n]);
                 self.alt = alt;
                 self.passthrough(output);
             } else {
-                self.render(det.layout.unwrap_or(Layout::Stereo), output);
+                self.render(layout, output);
             }
             return det;
         }
-        self.render(det.layout.unwrap_or(Layout::Stereo), output);
+        self.render(layout, output);
         let mut alt = std::mem::take(&mut self.alt);
         let n = output.len();
         self.passthrough(&mut alt[..n]);
@@ -748,6 +759,35 @@ impl Engine {
         self.alt = alt;
         self.route_fade -= 1;
         det
+    }
+
+    /// Mono (one channel, or the same on left and right) onto both front
+    /// channels at equal power, everything else silent, so surround treats
+    /// it as a centred stereo sound.
+    fn spread_mono(&mut self, active: ChannelSet) {
+        let b = self.block;
+        let single = (active.len() == 1)
+            .then(|| Channel::ALL.into_iter().find(|c| active.contains(*c)))
+            .flatten();
+        let (l, r) = (Channel::FrontLeft as usize, Channel::FrontRight as usize);
+        match single {
+            Some(ch) => {
+                let src = ch as usize;
+                for f in 0..b {
+                    let v = self.inputs[src][f] * std::f32::consts::FRAC_1_SQRT_2;
+                    self.inputs[l][f] = v;
+                    self.inputs[r][f] = v;
+                }
+                for (c, x) in self.inputs.iter_mut().enumerate() {
+                    if c != l && c != r {
+                        x[..b].iter_mut().for_each(|s| *s = 0.0);
+                    }
+                }
+            }
+            _ => {
+                // Dual mono: already the same on both sides.
+            }
+        }
     }
 
     /// The surround path (or placement / surround bypass), then the EQ

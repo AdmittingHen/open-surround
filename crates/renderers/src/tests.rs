@@ -1082,3 +1082,32 @@ fn a_layout_change_crossfades_without_a_click() {
         "bend {change} at the layout change vs {steady} when steady"
     );
 }
+
+#[test]
+fn mono_gets_full_surround_when_asked() {
+    // One channel only (front left): normally it passes through untouched
+    // (left ear only); with the override it plays centred through the
+    // whole surround path.
+    let frames = 48_000 * 4;
+    let src = noise(frames, 31, 0.3);
+    let input = stereo_input(frames, |i| (src[i], 0.0));
+    let mut g = dry();
+    let (out, det) = run(&mut engine(g), &input);
+    assert!(det.mono);
+    let ears = |o: &[f32]| {
+        let p = |c| {
+            channel(o, 2, c)[96_000..]
+                .iter()
+                .map(|v| v * v)
+                .sum::<f32>()
+        };
+        (p(0), p(1))
+    };
+    let (l, r) = ears(&out);
+    assert!(r < l * 1e-3, "untouched: left only ({l} {r})");
+    g.process_mono = true;
+    let (out, det) = run(&mut engine(g), &input);
+    assert!(det.mono, "still reported as mono (for the notice)");
+    let (l, r) = ears(&out);
+    assert!((10.0 * (l / r).log10()).abs() < 1.0, "centred: {l} {r}");
+}

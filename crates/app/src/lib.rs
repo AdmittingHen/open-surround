@@ -94,6 +94,8 @@ pub enum AppIssue {
     CaptureFailed,
     /// Mono content (not on pass-through): passes through unprocessed.
     Mono,
+    /// Mono content played with full surround anyway (the user's choice).
+    MonoProcessed,
     /// On pass-through but playing stereo or more: processing would help.
     PassthroughImprovable,
     /// A channel pattern that isn't a standard layout.
@@ -133,7 +135,14 @@ pub fn app_issues(app: &App) -> Vec<(&mixer::MixerRow, AppIssue)> {
                 .as_deref()
                 .is_some_and(|s| app.settings.monitors.placement_for(s).is_some());
             if !placed {
-                out.push((r, AppIssue::Mono));
+                out.push((
+                    r,
+                    if app.settings.global.process_mono {
+                        AppIssue::MonoProcessed
+                    } else {
+                        AppIssue::Mono
+                    },
+                ));
             }
         } else if r.nonstandard {
             out.push((r, AppIssue::Nonstandard));
@@ -348,6 +357,8 @@ pub enum Message {
     Latency(LatencyMode),
     Hrtf(HrtfSetting),
     PreventUpmix(bool),
+    /// Give mono the full surround treatment (main settings, all apps).
+    ProcessMono(bool),
     UpmixApplied(Result<bool, String>),
     RestartSoundServer,
     SoundServerRestarted(Result<(), String>),
@@ -1041,6 +1052,10 @@ impl App {
                 if let Some(c) = self.running.as_mut().and_then(|r| r.single()) {
                     let _ = c.stop_until_format_changes();
                 }
+            }
+            Message::ProcessMono(on) => {
+                self.settings.global.process_mono = on;
+                self.changed();
             }
             Message::Global(f, v) => {
                 if let Some(p) = self.editing_profile_mut() {
