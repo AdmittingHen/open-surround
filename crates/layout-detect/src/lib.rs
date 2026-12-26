@@ -287,7 +287,7 @@ impl Default for DetectorConfig {
         Self {
             active_threshold_dbfs: -60.0,
             hold_secs: 3.0,
-            layout_hold_secs: 15.0,
+            layout_hold_secs: 4.0,
             mono_trigger_secs: 2.0,
             mono_clear_secs: 1.0,
             dual_mono_db: 80.0,

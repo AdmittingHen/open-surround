@@ -198,7 +198,7 @@ fn hold_keeps_layout_through_quiet_surrounds() {
     let mut d = detector();
     run(&mut d, &signal(&bed, 1.0, &[]));
     let fronts = [FrontLeft, FrontRight, FrontCenter];
-    let r = run(&mut d, &signal(&fronts, 4.0, &[]));
+    let r = run(&mut d, &signal(&fronts, 3.5, &[]));
     assert_eq!(
         r.layout,
         Some(Layout::Surround51),
@@ -211,14 +211,14 @@ fn hold_keeps_layout_through_quiet_surrounds() {
     // A pause doesn't count towards dropping it.
     run(&mut d, &signal(&[], 30.0, &[]));
     assert_eq!(
-        run(&mut d, &signal(&fronts, 8.0, &[])).layout,
+        run(&mut d, &signal(&fronts, 0.3, &[])).layout,
         Some(Layout::Surround51),
-        "12 s of sound without the sides: still held"
+        "3.8 s of sound without the sides: still held"
     );
     assert_eq!(
-        run(&mut d, &signal(&fronts, 4.0, &[])).layout,
+        run(&mut d, &signal(&fronts, 1.0, &[])).layout,
         Some(Layout::Surround30),
-        "dropped after 15 s of sound without the sides"
+        "dropped after 4 s of sound without the sides"
     );
 }
 
