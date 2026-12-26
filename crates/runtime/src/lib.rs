@@ -19,6 +19,7 @@ pub mod host;
 pub mod insight;
 pub mod multi;
 pub mod status;
+mod stretch;
 
 pub use backend::{Backend, BackendError, NullBackend, TestBackend};
 pub use host::{Controller, Host, HostConfig};

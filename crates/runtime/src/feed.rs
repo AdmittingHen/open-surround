@@ -18,10 +18,10 @@ use dsp_core::DEVICE_CHANNELS;
 
 const CH: usize = DEVICE_CHANNELS;
 /// Interpolator: windowed sinc, taps at offsets −(TAPS/2 − 1) ..= TAPS/2.
-const TAPS: usize = 16;
-const HIST: usize = TAPS / 2 - 1;
-const AHEAD: usize = TAPS / 2;
-const PHASES: usize = 512;
+pub(crate) const TAPS: usize = 16;
+pub(crate) const HIST: usize = TAPS / 2 - 1;
+pub(crate) const AHEAD: usize = TAPS / 2;
+pub(crate) const PHASES: usize = 512;
 /// Largest speed change used to follow clock drift.
 const MAX_RATIO_DEV: f64 = 0.002;
 /// Speed change per second of extra (or missing) queued audio.
@@ -47,7 +47,7 @@ pub(crate) struct Read {
 }
 
 /// Polyphase windowed-sinc table, `PHASES + 1` rows of `TAPS`.
-fn table() -> Vec<f32> {
+pub(crate) fn table() -> Vec<f32> {
     let beta = 8.0f64;
     let i0 = |x: f64| {
         // Modified Bessel function of the first kind, order 0.

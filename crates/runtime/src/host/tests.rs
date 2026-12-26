@@ -197,3 +197,127 @@ fn keeps_playing_when_the_device_reports_a_large_queue() {
     let energy: f32 = out.iter().map(|v| v * v).sum();
     assert!(energy > 1.0, "audible output");
 }
+
+/// A capture and a playback device on separate clocks: the playback side
+/// takes `1 + drift` frames for every captured frame.
+struct DriftBackend {
+    shared: Arc<std::sync::Mutex<DriftIo>>,
+    drift: f64,
+    blocks_left: usize,
+    t: usize,
+}
+
+#[derive(Default)]
+struct DriftIo {
+    queue: f64,
+    max_queue: f64,
+    underruns: usize,
+    out: Vec<f32>,
+    reads: usize,
+}
+
+impl Backend for DriftBackend {
+    fn name(&self) -> String {
+        "drift".into()
+    }
+    fn sample_rate(&self) -> u32 {
+        48_000
+    }
+    fn output_channels(&self) -> usize {
+        2
+    }
+    fn read(&mut self, buf: &mut [f32]) -> Result<(), BackendError> {
+        if self.blocks_left == 0 {
+            return Err(BackendError::Fatal("done".into()));
+        }
+        self.blocks_left -= 1;
+        let frames = buf.len() / 12;
+        buf.fill(0.0);
+        for f in 0..frames {
+            // f64 phase, wrapped: an f32 time loses precision over a minute.
+            let x = (self.t % 48_000) as f64 * std::f64::consts::TAU * 220.0 / 48_000.0;
+            buf[f * 12] = (0.3 * x.sin()) as f32;
+            buf[f * 12 + 1] = (0.3 * (x + 0.5).sin()) as f32;
+            self.t += 1;
+        }
+        // The playback device used this much since the last block.
+        let mut io = self.shared.lock().expect("io");
+        io.reads += 1;
+        io.queue -= frames as f64 * (1.0 + self.drift);
+        if io.queue < 0.0 {
+            if io.reads > 400 {
+                io.underruns += 1;
+            }
+            io.queue = 0.0;
+        }
+        Ok(())
+    }
+    fn write(&mut self, buf: &[f32]) -> Result<(), BackendError> {
+        let mut io = self.shared.lock().expect("io");
+        io.queue += (buf.len() / 2) as f64;
+        if io.reads > 400 {
+            io.max_queue = io.max_queue.max(io.queue);
+        }
+        io.out.extend_from_slice(buf);
+        Ok(())
+    }
+    fn output_queue_frames(&mut self) -> Option<usize> {
+        Some(self.shared.lock().ok()?.queue as usize)
+    }
+}
+
+#[test]
+fn separate_clocks_are_followed_without_cuts_or_clicks() {
+    // ±0.1 %: five times what the old frame-at-a-time correction could
+    // follow; with it the queue grew until it was cut, again and again.
+    for drift in [0.0, 0.001, -0.001] {
+        let shared = Arc::new(std::sync::Mutex::new(DriftIo {
+            queue: 384.0,
+            ..DriftIo::default()
+        }));
+        let backend = DriftBackend {
+            shared: shared.clone(),
+            drift,
+            blocks_left: 9_000, // 24 s
+            t: 0,
+        };
+        let ctl = Host::spawn(
+            Box::new(backend),
+            engine(GlobalParams {
+                room_mix: 0.0,
+                ..GlobalParams::default()
+            }),
+            HostConfig::default(),
+        );
+        let start = Instant::now();
+        while shared.lock().expect("io").reads < 9_000 {
+            assert!(start.elapsed() < Duration::from_secs(300), "ran too slowly");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let cuts = ctl.status().snapshot().drift_adjustments;
+        drop(ctl);
+        let io = shared.lock().expect("io");
+        assert_eq!(cuts, 0, "drift {drift}: audio was cut {cuts} times");
+        assert_eq!(io.underruns, 0, "drift {drift}: ran dry");
+        assert!(
+            io.max_queue < 384.0 + 48.0 * 15.0,
+            "drift {drift}: queue grew to {} frames",
+            io.max_queue
+        );
+        let left: Vec<f32> = io.out.iter().step_by(2).copied().collect();
+        let settled = &left[left.len() / 2..];
+        let bend = settled
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0f32, f32::max);
+        let typical = settled[..48_000]
+            .windows(3)
+            .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            bend < typical * 1.5,
+            "drift {drift}: click {bend} vs {typical}"
+        );
+    }
+}

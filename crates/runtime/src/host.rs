@@ -349,6 +349,12 @@ fn worker_thread(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Speed change per second of queue above (or below) its target.
+const DRIFT_PER_SEC: f64 = 0.2;
+/// Largest speed change used to follow the output clock.
+const MAX_DRIFT: f64 = 0.005;
+
+#[allow(clippy::too_many_lines)]
 fn audio_thread(
     mut backend: Box<dyn Backend>,
     mut engine: Engine,
@@ -362,9 +368,16 @@ fn audio_thread(
     let oc = engine.output_channels();
     let sr = engine.sample_rate();
     let mut input = vec![0.0f32; b * DEVICE_CHANNELS];
-    // One spare frame for drift correction, and room to reshape a block.
-    let mut output = vec![0.0f32; (b + 1) * oc];
-    let mut stretched = vec![0.0f32; (b + 1) * oc];
+    let mut output = vec![0.0f32; b * oc];
+    // Following the output device's clock: the processed stream is played
+    // a touch faster or slower (at most 0.5 %, under 9 cents) so the queue
+    // stays at its target. Correcting by a frame now and then, as before,
+    // could follow at most ~0.02 % of drift: with two devices further
+    // apart than that (VB-Cable and a headset, say) the queue grew for
+    // minutes, then had to be cut, and kept being cut.
+    let mut stretch = crate::stretch::Stretch::new(oc, b);
+    let mut stretched = vec![0.0f32; crate::stretch::Stretch::max_out(b) * oc];
+    let mut queue_avg: Option<f64> = None;
     let mut enabled = cfg.enabled;
     let mut last_active = layout_detect::ChannelSet::EMPTY;
     let target = cfg.target_queue_blocks * b;
@@ -451,38 +464,43 @@ fn audio_thread(
         }
         status.set_meters(&input, out, oc);
 
-        // Drift control (see above): at most one frame dropped or repeated
-        // per window, inaudible.
-        let mut frames = b;
+        // Drift control (see above).
+        let mut step = 1.0f64;
+        let mut skip = false;
         since_catch_up = since_catch_up.saturating_add(1);
         if let Some(q) = backend.output_queue_frames() {
             if skip_blocks > 0 {
                 skip_blocks -= 1;
-                frames = 0;
+                skip = true;
                 status.add_adjustment();
             }
+            // Averaged over about half a second: devices pull in bursts.
+            let k = (b as f64 / (0.5 * f64::from(sr))).min(1.0);
+            let avg = queue_avg.map_or(q as f64, |a| a + k * (q as f64 - a));
+            queue_avg = Some(avg);
+            let err = (avg - target as f64) / f64::from(sr);
+            step = 1.0 + (err * DRIFT_PER_SEC).clamp(-MAX_DRIFT, MAX_DRIFT);
             win_min = win_min.min(q);
             win_len += 1;
             if win_len >= window {
                 let low = win_min;
                 win_min = usize::MAX;
                 win_len = 0;
-                if low > target + 4 * b && since_catch_up >= catch_up_every {
-                    // At most ~100 ms of skipping per episode.
+                // Only a real pile-up (far more than drift can build) is
+                // cut, in one jump; drift itself is followed by `step`.
+                let limit = target + (4 * b).max((0.15 * sr) as usize);
+                if low > limit && since_catch_up >= catch_up_every {
                     skip_blocks = ((low - target) / b).min(window);
                     since_catch_up = 0;
-                } else if frames != 0 && (low > target || low < b / 4) {
-                    // One frame fewer or more, spread smoothly over the
-                    // whole block (dropping or repeating a single frame
-                    // is a tiny click, and steady drift makes them a
-                    // constant faint crackle).
-                    frames = if low > target { b - 1 } else { b + 1 };
-                    reshape(&output[..b * oc], oc, &mut stretched[..frames * oc]);
-                    output[..frames * oc].copy_from_slice(&stretched[..frames * oc]);
-                    status.add_adjustment();
+                    queue_avg = None;
                 }
             }
         }
+        let frames = if skip {
+            0
+        } else {
+            stretch.process(&output[..b * oc], step, &mut stretched)
+        };
         lat_min = lat_min.min(backend.device_latency_us().unwrap_or(0));
         lat_len += 1;
         if lat_len >= window {
@@ -494,7 +512,7 @@ fn audio_thread(
 
         if frames == 0 {
             status.add_block();
-        } else if let Err(e) = backend.write(&output[..frames * oc]) {
+        } else if let Err(e) = backend.write(&stretched[..frames * oc]) {
             status.add_xrun();
             status.set_error(Some(e.to_string()));
             if matches!(e, BackendError::Fatal(_)) {
@@ -509,35 +527,6 @@ fn audio_thread(
 }
 
 /// Processing off: front pair (plus centre) straight through.
-/// Resample one block of `oc`-channel frames to the length of `out`
-/// (a frame more or fewer), keeping its first and last frames exactly, so
-/// it joins the blocks either side without a step. Catmull-Rom between
-/// frames; the speed change is under 1 % for one block (inaudible).
-fn reshape(input: &[f32], oc: usize, out: &mut [f32]) {
-    let n_in = input.len() / oc;
-    let n_out = out.len() / oc;
-    if n_in < 2 || n_out < 2 {
-        out.copy_from_slice(&input[..out.len()]);
-        return;
-    }
-    let at = |f: isize, c: usize| input[(f.clamp(0, n_in as isize - 1) as usize) * oc + c];
-    let step = (n_in - 1) as f32 / (n_out - 1) as f32;
-    for i in 0..n_out {
-        let t = i as f32 * step;
-        let k = (t.floor() as isize).min(n_in as isize - 1);
-        let x = t - k as f32;
-        for c in 0..oc {
-            let (p0, p1, p2, p3) = (at(k - 1, c), at(k, c), at(k + 1, c), at(k + 2, c));
-            out[i * oc + c] = p1
-                + 0.5
-                    * x
-                    * (p2 - p0
-                        + x * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3
-                            + x * (3.0 * (p1 - p2) + p3 - p0)));
-        }
-    }
-}
-
 fn bypass(input: &[f32], out: &mut [f32], oc: usize) {
     let frames = input.len() / DEVICE_CHANNELS;
     out.iter_mut().for_each(|s| *s = 0.0);
@@ -547,34 +536,6 @@ fn bypass(input: &[f32], out: &mut [f32], oc: usize) {
         out[f * oc] = i[0] + c;
         if oc > 1 {
             out[f * oc + 1] = i[1] + c;
-        }
-    }
-}
-
-#[cfg(test)]
-mod reshape_tests {
-    use super::reshape;
-
-    #[test]
-    fn a_reshaped_block_joins_its_neighbours_smoothly() {
-        // A sine across three blocks with the middle one a frame shorter
-        // or longer: no step where they join.
-        for extra in [-1isize, 1] {
-            let b = 128usize;
-            let sig = |i: f32| (i * 0.05).sin();
-            let block: Vec<f32> = (0..b).map(|i| sig((b + i) as f32)).collect();
-            let mut out = vec![0.0; (b as isize + extra) as usize];
-            reshape(&block, 1, &mut out);
-            let mut joined: Vec<f32> = (0..b).map(|i| sig(i as f32)).collect();
-            joined.extend(&out);
-            joined.extend((0..b).map(|i| sig((2 * b + i) as f32)));
-            let worst = joined
-                .windows(3)
-                .map(|w| (w[2] - 2.0 * w[1] + w[0]).abs())
-                .fold(0.0f32, f32::max);
-            // The sine itself bends at most 0.0025 per frame; dropping a
-            // raw frame instead would bend about 0.05.
-            assert!(worst < 0.004, "bend of {worst} with {extra:+} frame");
         }
     }
 }
