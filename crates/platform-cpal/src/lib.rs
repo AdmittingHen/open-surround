@@ -29,6 +29,7 @@ pub mod screens;
 pub mod sessions;
 #[cfg(windows)]
 mod winscreens;
+pub mod winvolume;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};

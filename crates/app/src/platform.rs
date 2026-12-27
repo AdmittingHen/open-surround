@@ -42,6 +42,10 @@ pub struct Running {
     /// Capture device name (Windows / macOS).
     #[cfg(cpal_backend)]
     pub capture: String,
+    /// Follows the Open Surround device's Windows volume (per-app mode,
+    /// where apps are captured before Windows applies it).
+    #[cfg(cpal_backend)]
+    pub volume: Option<platform_cpal::winvolume::EndpointVolume>,
     pub warning: Option<String>,
 }
 
@@ -885,6 +889,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             return Ok(Running {
                 audio: controller,
                 capture,
+                volume: None,
                 warning,
             });
         }
@@ -932,9 +937,16 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
                 channels,
             });
             let mixer = crate::mixer::Mixer::start(ctl, source, settings, rate, block);
+            // Apps are captured before Windows applies the device's volume,
+            // so the volume slider and keys would do nothing: apply it here.
+            let status = mixer.status_handle();
+            let volume = platform_cpal::winvolume::EndpointVolume::start(&device, move |g| {
+                status.set_master_volume(g);
+            });
             return Ok(Running {
                 audio: Audio::Mixer(mixer),
                 capture: device,
+                volume,
                 warning,
             });
         }
@@ -978,6 +990,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
             return Ok(Running {
                 audio: Audio::Mixer(mixer),
                 capture: device,
+                volume: None,
                 warning,
             });
         }
@@ -999,6 +1012,7 @@ pub fn start(settings: &Settings, preset: Option<eq::PresetKind>) -> Result<Runn
         Ok(Running {
             audio: Audio::Single(Box::new(controller)),
             capture,
+            volume: None,
             warning,
         })
     }
