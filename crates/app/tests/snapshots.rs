@@ -957,3 +957,104 @@ fn mono_with_full_surround_shows_a_yellow_notice() {
     let eff = app.settings.with_profile(app.settings.profiles.first());
     assert!(eff.global.process_mono);
 }
+
+#[test]
+fn saved_screens_can_be_removed_hidden_and_dont_pile_up() {
+    use open_surround::platform::merge_screens_renaming;
+    use presets::mix::MonitorChoice;
+    let mut app = rich_app();
+    assert_eq!(app.settings.monitors.monitors.len(), 3);
+    let _ = app.update(Message::MixMonitor(
+        "spotify".into(),
+        MonitorChoice::Monitor("DP-2".into()),
+    ));
+    let _ = app.update(Message::MonitorMoved("DP-2".into(), 2700.0, 0.0));
+
+    // The system renumbers DP-2 (as Windows does with \\.\DISPLAYn): the
+    // saved screen follows it instead of a second copy appearing.
+    let mut detected = app.detected.clone();
+    let i = detected.iter().position(|d| d.id == "DP-2").unwrap();
+    detected[i].id = "DP-7".into();
+    let (changed, renamed) = merge_screens_renaming(&mut app.settings.monitors, &detected);
+    assert!(changed);
+    assert_eq!(renamed, vec![("DP-2".to_owned(), "DP-7".to_owned())]);
+    assert_eq!(app.settings.monitors.monitors.len(), 3, "no pile-up");
+    let m = app
+        .settings
+        .monitors
+        .monitors
+        .iter()
+        .find(|m| m.id == "DP-7")
+        .unwrap();
+    assert_eq!(m.x, 2700.0, "kept where it was placed");
+
+    // Old copies from before (not connected) can be removed, one or all.
+    app.settings
+        .monitors
+        .monitors
+        .push(presets::mix::MonitorPos {
+            id: "OLD-1".into(),
+            name: "Old screen".into(),
+            x: 9000.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            around: None,
+            diagonal_in: 24.0,
+        });
+    app.settings
+        .monitors
+        .monitors
+        .push(presets::mix::MonitorPos {
+            id: "OLD-2".into(),
+            name: "Older screen".into(),
+            x: 9000.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            around: None,
+            diagonal_in: 24.0,
+        });
+    app.detected = detected;
+    app.screen = Screen::Screens;
+    capture_tall(&app, "screen_list", 2200.0);
+    let _ = app.update(Message::MonitorRemove("OLD-1".into()));
+    assert!(
+        !app.settings
+            .monitors
+            .monitors
+            .iter()
+            .any(|m| m.id == "OLD-1")
+    );
+    let _ = app.update(Message::MonitorRemoveDisconnected);
+    assert_eq!(app.settings.monitors.monitors.len(), 3);
+
+    // A connected screen can be hidden, stays out on re-detect, and comes
+    // back when shown.
+    let _ = app.update(Message::MonitorHide("HDMI-A-1".into()));
+    assert!(
+        !app.settings
+            .monitors
+            .monitors
+            .iter()
+            .any(|m| m.id == "HDMI-A-1")
+    );
+    let detected = app.detected.clone();
+    let _ = merge_screens_renaming(&mut app.settings.monitors, &detected);
+    assert!(
+        !app.settings
+            .monitors
+            .monitors
+            .iter()
+            .any(|m| m.id == "HDMI-A-1")
+    );
+    let _ = app.update(Message::MonitorShow("HDMI-A-1".into()));
+    assert!(
+        app.settings
+            .monitors
+            .monitors
+            .iter()
+            .any(|m| m.id == "HDMI-A-1")
+    );
+    assert!(app.settings.monitors.hidden.is_empty());
+}

@@ -285,6 +285,11 @@ pub enum Message {
     MonitorsEnabled(bool),
     MonitorAdd,
     MonitorRemove(String),
+    /// Remove every saved screen that isn't connected now.
+    MonitorRemoveDisconnected,
+    /// Keep a connected screen out of the arrangement (and show it again).
+    MonitorHide(String),
+    MonitorShow(String),
     MonitorSize(String, f32, f32),
     MonitorsReset,
     /// Circle drag: a monitor's direction (degrees, + = left) and distance.
@@ -733,9 +738,48 @@ impl App {
         let detected = w.screens();
         if detected != self.detected {
             self.detected = detected;
-            if platform::merge_screens(&mut self.settings.monitors, &self.detected) {
+            let (changed, renamed) =
+                platform::merge_screens_renaming(&mut self.settings.monitors, &self.detected);
+            for (old, new) in renamed {
+                self.retarget_monitor(&old, Some(&new));
+            }
+            if changed {
                 self.changed();
             }
+        }
+    }
+
+    /// Forget saved screen `id`: apps placed on it go back to automatic.
+    fn drop_monitor(&mut self, id: &str) {
+        let l = &mut self.settings.monitors;
+        l.monitors.retain(|m| m.id != id);
+        if l.front.as_deref() == Some(id) {
+            l.front = l.monitors.first().map(|m| m.id.clone());
+        }
+        self.retarget_monitor(id, None);
+        if self.monitor_selected.as_deref() == Some(id) {
+            self.monitor_selected = None;
+        }
+    }
+
+    /// Apps placed on screen `old` follow it to `new` (or go back to
+    /// automatic placement).
+    fn retarget_monitor(&mut self, old: &str, new: Option<&str>) {
+        let to = new.map_or(MonitorChoice::Auto, |n| {
+            MonitorChoice::Monitor(n.to_owned())
+        });
+        let mut moved = false;
+        for m in self.settings.app_mix.values_mut() {
+            if m.monitor == MonitorChoice::Monitor(old.to_owned()) {
+                m.monitor = to.clone();
+                moved = true;
+            }
+        }
+        if moved {
+            self.changed();
+        }
+        if self.monitor_selected.as_deref() == Some(old) {
+            self.monitor_selected = new.map(str::to_owned);
         }
     }
 
@@ -1130,17 +1174,45 @@ impl App {
                 self.changed();
             }
             Message::MonitorRemove(id) => {
+                self.drop_monitor(&id);
+                self.changed();
+            }
+            Message::MonitorRemoveDisconnected => {
+                let gone: Vec<String> = self
+                    .settings
+                    .monitors
+                    .monitors
+                    .iter()
+                    .filter(|m| !self.detected.iter().any(|d| d.id == m.id))
+                    .map(|m| m.id.clone())
+                    .collect();
+                for id in &gone {
+                    self.drop_monitor(id);
+                }
+                if !gone.is_empty() {
+                    self.changed();
+                }
+            }
+            Message::MonitorHide(id) => {
+                let name = self
+                    .settings
+                    .monitors
+                    .monitors
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                self.drop_monitor(&id);
                 let l = &mut self.settings.monitors;
-                l.monitors.retain(|m| m.id != id);
-                if l.front.as_deref() == Some(id.as_str()) {
-                    l.front = l.monitors.first().map(|m| m.id.clone());
+                if !l.hidden.iter().any(|h| h.id == id) {
+                    l.hidden.push(presets::mix::HiddenMonitor { id, name });
                 }
-                for m in self.settings.app_mix.values_mut() {
-                    if m.monitor == MonitorChoice::Monitor(id.clone()) {
-                        m.monitor = MonitorChoice::Auto;
-                    }
-                }
-                self.monitor_selected = None;
+                self.changed();
+            }
+            Message::MonitorShow(id) => {
+                self.settings.monitors.hidden.retain(|h| h.id != id);
+                let _ =
+                    platform::merge_screens_renaming(&mut self.settings.monitors, &self.detected);
                 self.changed();
             }
             Message::MonitorSize(id, w, h) => {

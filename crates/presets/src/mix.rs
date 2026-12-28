@@ -214,6 +214,16 @@ pub struct MonitorLayout {
     pub distance_loss_enabled: bool,
     /// How strongly: 1 = natural (−6 dB per doubling of distance), 0 = none.
     pub distance_loss: f32,
+    /// Connected screens the user hid: left out of the arrangement and of
+    /// placement until shown again.
+    pub hidden: Vec<HiddenMonitor>,
+}
+
+/// A screen kept out of the arrangement.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HiddenMonitor {
+    pub id: String,
+    pub name: String,
 }
 
 impl Default for MonitorLayout {
@@ -225,6 +235,7 @@ impl Default for MonitorLayout {
             enabled: true,
             distance_loss_enabled: true,
             distance_loss: 1.0,
+            hidden: Vec::new(),
         }
     }
 }

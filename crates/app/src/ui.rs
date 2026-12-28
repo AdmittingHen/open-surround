@@ -1907,6 +1907,82 @@ fn direction(p: renderers::Placement) -> String {
     }
 }
 
+/// Every saved screen with whether it's connected, to select, hide or
+/// remove it (old entries can't always be picked out on the canvas when
+/// they sit on top of each other), and the hidden ones to show again.
+fn screen_list(app: &App) -> Element<'_, Message> {
+    let l = &app.settings.monitors;
+    let connected = |id: &str| app.detected.iter().any(|d| d.id == id);
+    let gone = l.monitors.iter().filter(|m| !connected(&m.id)).count();
+    let mut list = column![].spacing(6);
+    for m in &l.monitors {
+        let on = connected(&m.id);
+        let front = l.front_monitor().is_some_and(|f| f.id == m.id);
+        let selected = app.monitor_selected.as_deref() == Some(m.id.as_str());
+        let mut status = String::from(if on { "Connected" } else { "Not connected" });
+        if front {
+            status.push_str(" · straight ahead");
+        }
+        let mut r = row![
+            column![
+                text(m.name.as_str()).size(14),
+                text(format!("{status} · {} × {} · {}", m.width, m.height, m.id)).size(12),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(text(if selected { "Selected" } else { "Select" }))
+                .style(button::secondary)
+                .on_press_maybe((!selected).then(|| Message::MonitorSelect(Some(m.id.clone())))),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center);
+        r = if on {
+            r.push(
+                tooltip(
+                    button(text("Hide"))
+                        .style(button::secondary)
+                        .on_press(Message::MonitorHide(m.id.clone())),
+                    container(text("Leave this screen out of the arrangement and of placement. You can show it again below.").size(13))
+                        .padding(8)
+                        .style(container::rounded_box),
+                    tooltip::Position::Top,
+                ),
+            )
+        } else {
+            r.push(
+                button(text("Remove"))
+                    .style(button::danger)
+                    .on_press(Message::MonitorRemove(m.id.clone())),
+            )
+        };
+        list = list.push(r);
+    }
+    if gone > 0 {
+        list = list.push(row![
+            space().width(Length::Fill),
+            button(text(format!("Remove all not connected ({gone})")))
+                .style(button::danger)
+                .on_press(Message::MonitorRemoveDisconnected),
+        ]);
+    }
+    if !l.hidden.is_empty() {
+        list = list.push(text("Hidden").size(14));
+        for h in &l.hidden {
+            list = list.push(
+                row![
+                    text(h.name.as_str()).width(Length::Fill),
+                    button(text("Show"))
+                        .style(button::secondary)
+                        .on_press(Message::MonitorShow(h.id.clone())),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            );
+        }
+    }
+    section("Your screens", list)
+}
+
 fn screens(app: &App) -> Element<'_, Message> {
     use crate::platform::WindowStatus as W;
     let l = &app.settings.monitors;
@@ -2064,6 +2140,8 @@ fn screens(app: &App) -> Element<'_, Message> {
         }
         body = body.push(section(m.name.as_str(), info));
     }
+
+    body = body.push(screen_list(app));
 
     body = body.push(section(
         "Sound",

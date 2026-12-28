@@ -229,9 +229,43 @@ pub fn merge_screens(
     layout: &mut presets::mix::MonitorLayout,
     detected: &[DetectedScreen],
 ) -> bool {
+    merge_screens_renaming(layout, detected).0
+}
+
+/// [`merge_screens`], also returning screens that came back under a new
+/// id (old id, new id), so references to them can follow.
+///
+/// A screen the system now reports under a new id (Windows renumbers
+/// `\\.\DISPLAYn` after a reconnect, a driver update or sleep) takes
+/// over the saved screen with the same name and size that isn't
+/// connected any more, keeping where it was placed, instead of being
+/// added again (saved screens used to pile up). Hidden screens stay out.
+pub fn merge_screens_renaming(
+    layout: &mut presets::mix::MonitorLayout,
+    detected: &[DetectedScreen],
+) -> (bool, Vec<(String, String)>) {
     let before = layout.clone();
     let fresh = layout.monitors.is_empty();
+    let mut renamed = Vec::new();
     for d in detected {
+        if layout.hidden.iter().any(|h| h.id == d.id) {
+            continue;
+        }
+        if !layout.monitors.iter().any(|m| m.id == d.id) {
+            let stale = layout.monitors.iter_mut().find(|m| {
+                !detected.iter().any(|x| x.id == m.id)
+                    && m.name == d.name
+                    && (m.width - d.width).abs() < 0.5
+                    && (m.height - d.height).abs() < 0.5
+            });
+            if let Some(m) = stale {
+                let old = std::mem::replace(&mut m.id, d.id.clone());
+                if layout.front.as_deref() == Some(old.as_str()) {
+                    layout.front = Some(d.id.clone());
+                }
+                renamed.push((old, d.id.clone()));
+            }
+        }
         match layout.monitors.iter_mut().find(|m| m.id == d.id) {
             Some(m) => {
                 m.name.clone_from(&d.name);
@@ -264,11 +298,15 @@ pub fn merge_screens(
         }
     }
     if layout.front.is_none()
-        && let Some(p) = detected.iter().find(|d| d.primary).or(detected.first())
+        && let Some(p) = detected
+            .iter()
+            .filter(|d| !layout.hidden.iter().any(|h| h.id == d.id))
+            .find(|d| d.primary)
+            .or(detected.first())
     {
         layout.front = Some(p.id.clone());
     }
-    *layout != before
+    (*layout != before, renamed)
 }
 
 fn overlaps(ms: &[presets::mix::MonitorPos], d: &DetectedScreen) -> bool {
