@@ -303,7 +303,14 @@ jobs:
   # The beta branch keeps one rolling pre-release, "beta", with the newest
   # beta installers (main's stay as run artifacts; tags make releases).
   beta-release:
-    if: github.ref == 'refs/heads/beta'
+    # Publish even if only macOS failed: GitHub's macOS runners are often
+    # unavailable, which used to hold back every beta. (The main release
+    # still needs every platform.)
+    if: >-
+      always() && github.ref == 'refs/heads/beta' &&
+      needs.version.result == 'success' && needs.linux.result == 'success' &&
+      needs.windows.result == 'success' && needs.arch.result == 'success' &&
+      needs.flatpak.result == 'success'
     needs: [version, linux, windows, macos, arch, flatpak]
     runs-on: ubuntu-latest
     permissions:
@@ -316,6 +323,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
+          MAC: ${{ needs.macos.result }}
         run: |
           mkdir dist
           # Installers only (not the driver build), each named as a beta.
@@ -328,4 +336,4 @@ jobs:
           gh release delete beta --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
           gh release create beta dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --prerelease --title "Open Surround beta ($VERSION, ${GITHUB_SHA::7})" \
-            --notes "Rolling beta built from the beta branch at ${GITHUB_SHA::7}. Replaced on every push to beta. Installs as Open Surround Beta (packages: open-surround-beta). Arch: packaging/linux/arch-beta."
+            --notes "Rolling beta built from the beta branch at ${GITHUB_SHA::7}. Replaced on every push to beta. Installs as Open Surround Beta (packages: open-surround-beta). Arch: packaging/linux/arch-beta.$( [ "$MAC" = success ] || echo ' No macOS installer this time: the macOS build could not run.' )"
