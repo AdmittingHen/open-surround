@@ -46,6 +46,10 @@ pub trait Backend: Send {
     fn device_latency_us(&mut self) -> Option<u64> {
         None
     }
+    /// Times the output device found nothing ready to play, if known.
+    fn device_underruns(&mut self) -> Option<u64> {
+        None
+    }
 }
 
 /// Produces silence at real time; for running the UI with no audio device.

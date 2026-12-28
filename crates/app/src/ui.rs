@@ -2991,6 +2991,25 @@ fn auto_mode(app: &App) -> Element<'_, Message> {
 
 // ---------------------------------------------------------------- device
 
+/// How hard the audio thread is working, and whether the output device
+/// ever ran out: the first thing to look at when sound crackles.
+fn load_text(running: bool, load: f32, underruns: u64) -> String {
+    if !running {
+        return String::new();
+    }
+    let pct = (load * 100.0).round();
+    let how = if load < 0.5 {
+        "fine"
+    } else if load < 0.9 {
+        "busy"
+    } else {
+        "falling behind (sound will crackle)"
+    };
+    format!(
+        "Processing load {pct:.0} % of real time at worst lately ({how}) · output ran out {underruns} times"
+    )
+}
+
 fn device(app: &App) -> Element<'_, Message> {
     let s = &app.status;
     let g = &app.settings.global;
@@ -3141,6 +3160,7 @@ fn device(app: &App) -> Element<'_, Message> {
             "Status",
             column![
                 text(state).size(13),
+                text(load_text(s.running, s.load, s.device_underruns)).size(13),
                 button(text("Restart audio"))
                     .style(button::secondary)
                     .on_press(Message::RestartAudio)

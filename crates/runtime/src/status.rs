@@ -38,6 +38,10 @@ pub struct Status {
     xruns: AtomicU64,
     adjustments: AtomicU64,
     latency_us: AtomicU64,
+    /// Processing time per block as a share of the block's duration: the
+    /// worst lately (decays), and output callbacks that found nothing.
+    load: AtomicU32,
+    device_underruns: AtomicU64,
     sample_rate: AtomicU32,
     limiter_db: AtomicU32,
     /// System volume of the Open Surround device (linear gain), set by the
@@ -67,6 +71,8 @@ impl Default for Status {
             xruns: AtomicU64::new(0),
             adjustments: AtomicU64::new(0),
             latency_us: AtomicU64::new(0),
+            load: AtomicU32::new(0),
+            device_underruns: AtomicU64::new(0),
             sample_rate: AtomicU32::new(0),
             limiter_db: AtomicU32::new(0),
             master: AtomicU32::new(1.0f32.to_bits()),
@@ -93,6 +99,11 @@ pub struct StatusSnapshot {
     pub xruns: u64,
     pub drift_adjustments: u64,
     pub latency_ms: f32,
+    /// Worst recent processing time as a share of real time (1.0 = it
+    /// takes as long to process a block as to play it: falling behind).
+    pub load: f32,
+    /// Times the output device found nothing ready to play.
+    pub device_underruns: u64,
     pub sample_rate: u32,
     pub limiter_db: f32,
     pub error: Option<String>,
@@ -205,6 +216,17 @@ impl Status {
         *self.error.lock().expect("status lock") = e;
     }
 
+    /// One block took `share` of its own duration to process.
+    pub(crate) fn add_load(&self, share: f32) {
+        // Worst lately: jumps up, eases down over a few seconds.
+        let old = load_f32(&self.load);
+        store_f32(&self.load, share.max(old * 0.998));
+    }
+
+    pub(crate) fn set_device_underruns(&self, n: u64) {
+        self.device_underruns.store(n, Ordering::Relaxed);
+    }
+
     pub(crate) fn set_backend(&self, name: String) {
         *self.backend.lock().expect("status lock") = name;
     }
@@ -228,6 +250,8 @@ impl Status {
             xruns: self.xruns.load(Ordering::Relaxed),
             drift_adjustments: self.adjustments.load(Ordering::Relaxed),
             latency_ms: self.latency_us.load(Ordering::Relaxed) as f32 / 1000.0,
+            load: load_f32(&self.load),
+            device_underruns: self.device_underruns.load(Ordering::Relaxed),
             sample_rate: self.sample_rate.load(Ordering::Relaxed),
             limiter_db: load_f32(&self.limiter_db),
             error: self.error.lock().expect("status lock").clone(),

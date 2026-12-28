@@ -23,6 +23,7 @@ pub mod mactap;
 pub mod period;
 #[cfg(windows)]
 pub mod procloop;
+pub mod realtime;
 pub mod scream;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod screens;
@@ -442,6 +443,7 @@ impl CpalBackend {
     }
 
     fn open_with(cfg: CpalConfig, playback_only: bool) -> Result<Self, BackendError> {
+        realtime::keep_process_responsive();
         let mut me = Self {
             playback_only,
             cfg,
@@ -916,6 +918,9 @@ impl Backend for CpalBackend {
     }
 
     fn write(&mut self, buf: &[f32]) -> Result<(), BackendError> {
+        // This runs on the audio thread: have Windows schedule it as pro
+        // audio (once).
+        realtime::ensure_pro_audio_thread();
         let Some(out) = self.output.as_mut() else {
             return Err(BackendError::Disconnected("not connected".into()));
         };
@@ -956,6 +961,10 @@ impl Backend for CpalBackend {
             chunk.commit_all();
         }
         Ok(())
+    }
+
+    fn device_underruns(&mut self) -> Option<u64> {
+        Some(self.underruns())
     }
 
     fn output_queue_frames(&mut self) -> Option<usize> {

@@ -451,6 +451,8 @@ fn audio_thread(
             }
         }
 
+        // Processing time (from here to handing the block on).
+        let started = std::time::Instant::now();
         let out = &mut output[..b * oc];
         if enabled {
             let det = engine.process(&input, out);
@@ -510,6 +512,10 @@ fn audio_thread(
             lat_len = 0;
         }
 
+        status.add_load((started.elapsed().as_secs_f64() * f64::from(sr) / b as f64) as f32);
+        if let Some(n) = backend.device_underruns() {
+            status.set_device_underruns(n);
+        }
         if frames == 0 {
             status.add_block();
         } else if let Err(e) = backend.write(&stretched[..frames * oc]) {

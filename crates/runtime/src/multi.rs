@@ -475,7 +475,9 @@ fn audio_thread(
         }
     };
 
+    let block_secs = b as f64 / f64::from(cfg.sample_rate.max(1));
     while running.load(Ordering::Relaxed) {
+        let started = std::time::Instant::now();
         while let Ok(c) = cmds.pop() {
             match c {
                 Command::Add(mut app) => {
@@ -516,7 +518,13 @@ fn audio_thread(
                 Command::Engine(key, mut e) => {
                     if let Some(a) = apps.iter_mut().find(|a| a.key == key) {
                         // Keep the app's placement across profile changes.
-                        if let Some(p) = a.engine.placement() {
+                        // The new engine normally comes with it already
+                        // (built off this thread); building filters here
+                        // stalls every app's sound, so only when it
+                        // doesn't (placement set while it was being built).
+                        if let Some(p) = a.engine.placement()
+                            && e.placement().is_none()
+                        {
                             let f = e.filter_builder().build_placed(p);
                             retire(Garbage::Filters(e.install_placement(Some((p, f)))), garbage);
                         }
@@ -742,6 +750,10 @@ fn audio_thread(
         limiter.process_interleaved(&mut mix);
         status.set_limiter_db(limiter.gain_reduction_db());
         status.set_meters(&insum, &mix, oc);
+        status.add_load((started.elapsed().as_secs_f64() / block_secs) as f32);
+        if let Some(n) = backend.device_underruns() {
+            status.set_device_underruns(n);
+        }
         match backend.write(&mix) {
             Ok(()) => status.add_block(),
             Err(BackendError::Fatal(e)) => {
