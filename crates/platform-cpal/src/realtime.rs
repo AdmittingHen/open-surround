@@ -18,61 +18,31 @@ pub fn keep_process_responsive() {
 }
 
 /// Register the calling thread as a "Pro Audio" thread for the rest of its
-/// life (once per thread; cheap to call every block).
+/// life (once per thread; cheap to call every block). Windows removes the
+/// registration itself when the thread ends; undoing it from a thread-local
+/// destructor (during thread teardown) is not safe, so it never is.
 pub fn ensure_pro_audio_thread() {
     #[cfg(windows)]
     {
         thread_local! {
-            static GUARD: std::cell::OnceCell<Option<ProAudioThread>> =
-                const { std::cell::OnceCell::new() };
+            static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
-        GUARD.with(|g| {
-            g.get_or_init(pro_audio_thread);
+        DONE.with(|d| {
+            if !d.get() {
+                d.set(true);
+                imp::pro_audio_thread();
+            }
         });
-    }
-}
-
-/// Register the calling thread as a "Pro Audio" thread for as long as the
-/// returned guard lives (call on the audio thread itself).
-pub fn pro_audio_thread() -> Option<ProAudioThread> {
-    #[cfg(windows)]
-    {
-        imp::pro_audio_thread()
-    }
-    #[cfg(not(windows))]
-    {
-        None
-    }
-}
-
-/// While alive, the thread that made it is scheduled as "Pro Audio".
-pub struct ProAudioThread {
-    #[cfg(windows)]
-    handle: windows::Win32::Foundation::HANDLE,
-}
-
-impl std::fmt::Debug for ProAudioThread {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ProAudioThread")
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProAudioThread {
-    fn drop(&mut self) {
-        imp::revert(self.handle);
     }
 }
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::Threading::{
-        AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, GetCurrentProcess,
-        PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
-        ProcessPowerThrottling, SetProcessInformation,
+        AvSetMmThreadCharacteristicsW, GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
     };
     use windows::core::w;
 
