@@ -689,6 +689,7 @@ fn audio_thread(
 
             if inspected {
                 app_status.insight.record(
+                    (a.feed.ratio(), read.dropped),
                     &a.block_in,
                     out,
                     oc,

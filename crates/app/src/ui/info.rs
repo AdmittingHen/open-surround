@@ -73,6 +73,9 @@ pub(super) fn view(app: &App, id: &str) -> Element<'static, Message> {
         outs = outs.push(bar(n, *level));
     }
     outs = outs.push(text(format!("App volume {:.0} %", mix.volume * 100.0)).size(12));
+    if s.blocks > 0 {
+        outs = outs.push(text(timing_text(s.speed, s.cuts)).size(12));
+    }
     body = body.push(
         row![
             container(ins)
@@ -107,6 +110,25 @@ fn bar(label: String, level: f32) -> Element<'static, Message> {
     .spacing(8)
     .align_y(Alignment::Center)
     .into()
+}
+
+/// The app's clock against the output's, and pile-ups cut.
+fn timing_text(speed: f32, cuts: u32) -> String {
+    let pct = (speed - 1.0) * 100.0;
+    let clock = if pct.abs() < 0.005 {
+        "Its clock matches your output's".to_owned()
+    } else {
+        format!(
+            "Its clock runs {:.2} % {} than your output's (followed smoothly)",
+            pct.abs(),
+            if pct > 0.0 { "faster" } else { "slower" }
+        )
+    };
+    match cuts {
+        0 => clock,
+        1 => format!("{clock} · 1 pile-up cut"),
+        n => format!("{clock} · {n} pile-ups cut"),
+    }
 }
 
 fn db_text(level: f32) -> String {

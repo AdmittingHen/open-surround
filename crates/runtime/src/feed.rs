@@ -10,8 +10,8 @@
 //! - clock drift was handled by dropping queued audio.
 //!
 //! Now the cushion follows the bursts the app actually delivers, and drift
-//! is absorbed by playing a touch faster or slower (at most 0.2 %, about
-//! 3 cents, far below what anyone can hear) through a band-limited
+//! is absorbed by playing a touch faster or slower (at most 0.5 %, under
+//! 9 cents, far below what anyone can hear) through a band-limited
 //! interpolator. While the clocks agree it is an exact copy.
 
 use dsp_core::DEVICE_CHANNELS;
@@ -22,14 +22,22 @@ pub(crate) const TAPS: usize = 16;
 pub(crate) const HIST: usize = TAPS / 2 - 1;
 pub(crate) const AHEAD: usize = TAPS / 2;
 pub(crate) const PHASES: usize = 512;
-/// Largest speed change used to follow clock drift.
-const MAX_RATIO_DEV: f64 = 0.002;
-/// Speed change per second of extra (or missing) queued audio.
+/// Largest speed change used to follow clock drift (0.5 %, under 9 cents).
+const MAX_RATIO_DEV: f64 = 0.005;
+/// Speed change per second of extra (or missing) queued audio, and how
+/// fast a steady clock difference is learned (so the queue returns to its
+/// target instead of settling above it).
 const RATIO_PER_SEC: f64 = 0.1;
+const LEARN_PER_SEC: f64 = 0.01;
 /// Blocks queued before playing, at least, and the most extra margin
 /// it grows to after running dry (on top of the burst size).
 pub(crate) const PRIME_BLOCKS: usize = 2;
 const MAX_MARGIN_BLOCKS: usize = 8;
+/// Extra queued audio allowed before a pile-up is cut (seconds), at first
+/// and at most; it doubles each time cuts come close together, and an
+/// app's largest burst is allowed on top.
+const ALLOW_SECS: f64 = 0.1;
+const MAX_ALLOW_SECS: f64 = 0.4;
 /// Frames faded at a start, a stop or a seam.
 const SEAM: usize = 64;
 
@@ -100,17 +108,28 @@ pub(crate) struct Feed {
     len: usize,
     pos: f64,
     ratio: f64,
+    /// The learned clock difference (speed offset).
+    learned: f64,
     /// Queued audio (frames), averaged over about a second.
     fill: f64,
     /// Frames in the ring after the last read, and the biggest burst
     /// that arrived between two reads, this window and the last.
     after_read: usize,
-    /// The three largest arrivals this window (largest first); the third
-    /// is the burst size, so a one-off stall isn't taken for one.
+    /// The three largest arrivals this window (largest first); the second
+    /// is the burst size, so a chunk that recurs counts but a one-off
+    /// stall isn't taken for one.
     top: [usize; 3],
     burst: usize,
     burst_last: usize,
     burst_count: usize,
+    /// The largest arrival this window and the last (for the pile-up
+    /// limit: an uneven app's big chunk is not a pile-up).
+    peak: usize,
+    peak_last: usize,
+    /// Extra audio allowed before cutting (seconds), and blocks since the
+    /// last cut.
+    allow: f64,
+    since_cut: usize,
     /// Extra margin (blocks) beyond the burst, grown each time it ran dry.
     margin: usize,
     calm: usize,
@@ -139,12 +158,17 @@ impl Feed {
             len: 0,
             pos: 0.0,
             ratio: 1.0,
+            learned: 0.0,
             fill: 0.0,
             after_read: 0,
             top: [0; 3],
             burst: 0,
             burst_last: 0,
             burst_count: 0,
+            peak: 0,
+            peak_last: 0,
+            allow: ALLOW_SECS,
+            since_cut: usize::MAX / 2,
             margin: PRIME_BLOCKS,
             calm: 0,
             primed: false,
@@ -160,14 +184,16 @@ impl Feed {
     }
 
     /// The speed it plays at now (1.0 = as captured).
-    #[cfg(test)]
     pub(crate) fn ratio(&self) -> f64 {
         self.ratio
     }
 
-    /// Frames it aims to keep queued on average.
+    /// Frames it aims to keep queued on average: the margin plus the
+    /// burst size. (Half a burst is enough when bursts are even, but an
+    /// uneven app's big chunk comes after a gap as long as itself, and the
+    /// queue must last through that gap.)
     fn target(&self) -> usize {
-        self.margin * self.block + self.burst.max(self.burst_last) / 2
+        self.margin * self.block + self.burst.max(self.burst_last)
     }
 
     /// Frames to have queued before starting.
@@ -219,23 +245,39 @@ impl Feed {
             self.top[2] = arrived;
             self.top.sort_unstable_by(|a, b| b.cmp(a));
         }
-        self.burst = self.top[2];
+        self.burst = self.top[1];
+        self.peak = self.peak.max(arrived);
         self.burst_count += 1;
         let window = (5.0 * self.rate) as usize / b.max(1);
         if self.burst_count >= window {
             self.burst_last = self.burst;
+            self.peak_last = self.peak;
             self.top = [0; 3];
             self.burst = 0;
+            self.peak = 0;
             self.burst_count = 0;
+        }
+        self.since_cut = self.since_cut.saturating_add(1);
+        // A minute without a cut: back to the usual allowance.
+        if self.since_cut as f64 * b as f64 > 60.0 * self.rate {
+            self.allow = ALLOW_SECS;
         }
 
         // A real pile-up (a stall, or audio queued while starting): drop
         // the part beyond the limit rather than lag behind for seconds
-        // (what's left is drained by playing slightly faster).
-        let keep = self.prime_at() + 8 * b;
-        let limit = keep + self.burst.max(self.burst_last).max(2 * SEAM);
+        // (what's left is drained by playing slightly faster). The limit
+        // is a time, not a count of blocks (blocks are short at high
+        // sample rates), plus the largest chunk the app delivers.
+        let keep = self.prime_at() + (8 * b).max((0.02 * self.rate) as usize);
+        let allowance = (8 * b).max((self.allow * self.rate) as usize);
+        let limit = self.prime_at() + allowance + self.peak.max(self.peak_last).max(2 * SEAM);
         let mut avail = avail;
         if avail > limit {
+            // Cuts close together: this app needs more room.
+            if (self.since_cut as f64 * b as f64) < 10.0 * self.rate {
+                self.allow = (self.allow * 2.0).min(MAX_ALLOW_SECS);
+            }
+            self.since_cut = 0;
             // One clean, crossfaded jump (always longer than the
             // crossfade), keeping a few blocks to drain by playing faster.
             let drop = avail - keep;
@@ -330,7 +372,10 @@ impl Feed {
             // Ran dry: fade out what just played (backwards, so it joins
             // without a jump), and give it more margin next time.
             self.primed = false;
-            self.margin = (self.margin + 1).min(MAX_MARGIN_BLOCKS);
+            // Most margin: some blocks, or 60 ms (blocks are short at
+            // high sample rates).
+            let most = MAX_MARGIN_BLOCKS.max((0.06 * self.rate / b as f64).ceil() as usize);
+            self.margin = (self.margin + 1).min(most);
             self.calm = 0;
             for f in 0..b {
                 let w = 1.0 - (f + 1) as f32 / b as f32;
@@ -405,7 +450,10 @@ impl Feed {
         let k = (b as f64 / self.rate).min(1.0);
         self.fill += k * (queued - self.fill);
         let err = (self.fill - self.target() as f64) / self.rate;
-        self.ratio = 1.0 + (err * RATIO_PER_SEC).clamp(-MAX_RATIO_DEV, MAX_RATIO_DEV);
+        self.learned =
+            (self.learned + err * LEARN_PER_SEC * k).clamp(-MAX_RATIO_DEV, MAX_RATIO_DEV);
+        self.ratio =
+            1.0 + (self.learned + err * RATIO_PER_SEC).clamp(-MAX_RATIO_DEV, MAX_RATIO_DEV);
 
         // After a long calm stretch, give back extra margin.
         self.calm += 1;
@@ -560,6 +608,57 @@ mod tests {
 
         // A jump straight to the newer audio would bend by up to ~1.
         assert!(worst_bend(after) < 0.05, "click: {}", worst_bend(after));
+    }
+
+    #[test]
+    fn uneven_apps_at_96k_with_drift_are_not_cut() {
+        // 10 ms chunks, but every 2 s one 40 ms chunk after a 30 ms gap
+        // (games render unevenly), at 96 kHz with 128-frame blocks, and
+        // the app's clock 0.3 % fast.
+        let sr = 96_000u32;
+        let (mut p, c) = rtrb::RingBuffer::<f32>::new(sr as usize * CH);
+        let mut feed = Feed::new(c, B, sr);
+        let mut out = vec![0.0f32; B * CH];
+        let (mut owed, mut n, mut drops, mut xruns) = (0.0f64, 0usize, 0, 0);
+        let mut left = Vec::new();
+        let chunk = 960;
+        let blocks = 60 * sr as usize / B;
+        let mut held = 0usize;
+        for i in 0..blocks {
+            owed += B as f64 * 1.003;
+            while owed >= chunk as f64 {
+                owed -= chunk as f64;
+                // Every 2 s hold three chunks back, then send all four.
+                let cycle = (n / chunk) % 200;
+                if (1..=3).contains(&cycle) && held < 3 {
+                    held += 1;
+                    n += chunk;
+                    continue;
+                }
+                let frames = chunk * (1 + held);
+                held = 0;
+                for f in 0..frames {
+                    let v = ((n - (frames - chunk) + f) as f64 * 0.03).sin() as f32 * 0.5;
+                    for ch in 0..CH {
+                        let _ = p.push(if ch < 2 { v } else { 0.0 });
+                    }
+                }
+                n += chunk;
+            }
+            let r = feed.read(&mut out);
+            if i > blocks / 10 {
+                drops += usize::from(r.dropped);
+                xruns += usize::from(r.xrun);
+            }
+            left.extend(out.iter().step_by(CH).copied());
+        }
+        assert_eq!(drops, 0, "cut {drops} times");
+        assert_eq!(xruns, 0, "ran dry {xruns} times");
+        assert!(
+            (feed.ratio() - 1.003).abs() < 5e-4,
+            "follows the clock: {}",
+            feed.ratio()
+        );
     }
 
     #[test]

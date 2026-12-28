@@ -41,6 +41,8 @@ pub struct Insight {
     dyn_bands: AtomicU8,
     limiter_db: AtomicU32,
     volume: AtomicU32,
+    speed: AtomicU32,
+    cuts: AtomicU32,
     pre: Box<[AtomicU32]>,
     post: Box<[AtomicU32]>,
     write: AtomicUsize,
@@ -65,6 +67,8 @@ impl Default for Insight {
             dyn_bands: AtomicU8::new(0),
             limiter_db: z(),
             volume: AtomicU32::new(1.0f32.to_bits()),
+            speed: AtomicU32::new(1.0f32.to_bits()),
+            cuts: AtomicU32::new(0),
             pre: (0..SCOPE).map(|_| z()).collect(),
             post: (0..SCOPE).map(|_| z()).collect(),
             write: AtomicUsize::new(0),
@@ -94,6 +98,10 @@ pub struct InsightSnapshot {
     pub dynamic: Vec<(f32, f32)>,
     pub limiter_db: f32,
     pub volume: f32,
+    /// How fast its audio is played to keep up with the output's clock
+    /// (1.0: the clocks agree), and pile-ups cut since it was picked.
+    pub speed: f32,
+    pub cuts: u32,
     /// The latest samples (mono) before and after the dynamic EQ, oldest
     /// first, equal lengths.
     pub before_dynamic: Vec<f32>,
@@ -106,6 +114,7 @@ impl Insight {
         let k = key.unwrap_or(NOBODY);
         if self.key.swap(k, Ordering::Relaxed) != k {
             self.blocks.store(0, Ordering::Relaxed);
+            self.cuts.store(0, Ordering::Relaxed);
             for a in self.slot_in.iter().chain(&self.slot_out) {
                 st(a, 0.0);
             }
@@ -123,6 +132,7 @@ impl Insight {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn record(
         &self,
+        timing: (f64, bool),
         input: &[f32],
         output: &[f32],
         out_ch: usize,
@@ -150,6 +160,10 @@ impl Insight {
         self.out_channels.store(n as u8, Ordering::Relaxed);
         self.passthrough.store(passthrough, Ordering::Relaxed);
         st(&self.volume, volume);
+        st(&self.speed, timing.0 as f32);
+        if timing.1 {
+            self.cuts.fetch_add(1, Ordering::Relaxed);
+        }
 
         let view = engine
             .map(Engine::stage_view)
@@ -226,6 +240,8 @@ impl Insight {
                 .collect(),
             limiter_db: ld(&self.limiter_db),
             volume: ld(&self.volume),
+            speed: ld(&self.speed),
+            cuts: self.cuts.load(Ordering::Relaxed),
             before_dynamic: ring(&self.pre),
             after_dynamic: ring(&self.post),
         }
