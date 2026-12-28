@@ -66,17 +66,10 @@ mod imp {
         };
     }
 
-    pub(super) fn pro_audio_thread() -> Option<super::ProAudioThread> {
+    pub(super) fn pro_audio_thread() {
         let mut index = 0u32;
-        // SAFETY: a static wide string and a valid out pointer.
-        let handle =
-            unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &raw mut index) }.ok()?;
-        Some(super::ProAudioThread { handle })
-    }
-
-    pub(super) fn revert(handle: HANDLE) {
-        // SAFETY: the handle came from AvSetMmThreadCharacteristicsW on
-        // this thread.
-        let _ = unsafe { AvRevertMmThreadCharacteristics(handle) };
+        // SAFETY: a static wide string and a valid out pointer that lives
+        // across the call.
+        let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &raw mut index) };
     }
 }
