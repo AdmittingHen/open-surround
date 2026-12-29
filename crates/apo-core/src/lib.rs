@@ -159,6 +159,9 @@ impl Processor {
     /// Process `frames` interleaved frames in the endpoint layout. `input`
     /// and `output` may alias in the caller (copy first); never allocates.
     pub fn process(&mut self, input: &[f32], output: &mut [f32], frames: usize) {
+        // The Windows audio engine's thread: set flush-to-zero only while
+        // we run, and hand its mode back afterwards.
+        let _ftz = fpmode::NoDenormals::new();
         let ch = self.fmt.channels;
         for f in 0..frames {
             let src = &input[f * ch..(f + 1) * ch];

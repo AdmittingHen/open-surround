@@ -10,6 +10,7 @@ publish = false
 
 [dependencies]
 dsp-core = { path = "../dsp-core" }
+fpmode = { path = "../fpmode" }
 eq = { path = "../eq" }
 layout-detect = { path = "../layout-detect" }
 presets = { path = "../presets" }

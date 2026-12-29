@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 automode = { path = "../automode" }
 dsp-core = { path = "../dsp-core" }
+fpmode = { path = "../fpmode" }
 eq = { path = "../eq" }
 hrtf = { path = "../hrtf" }
 layout-detect = { path = "../layout-detect" }

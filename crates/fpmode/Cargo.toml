@@ -1,0 +1,17 @@
+[package]
+name = "fpmode"
+description = "Treat tiny floating-point values as zero on audio threads, so fading tails don't slow DSP down"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+# Changing the CPU's float mode needs inline assembly; it is confined to
+# this crate (checked with `deny`, opted into per item).
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

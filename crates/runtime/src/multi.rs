@@ -242,6 +242,7 @@ impl MultiHost {
         let worker = std::thread::Builder::new()
             .name("opensurround-mix-worker".into())
             .spawn(move || {
+                fpmode::flush_denormals_on_this_thread();
                 let mut cmd_tx = cmd_tx;
                 let send = |c: Command, tx: &mut rtrb::Producer<Command>| {
                     let mut c = c;
@@ -453,6 +454,8 @@ fn audio_thread(
     app_status: &AppStatus,
     running: &AtomicBool,
 ) {
+    // Fading tails must not drop into slow subnormal floats once sound stops.
+    fpmode::flush_denormals_on_this_thread();
     let b = cfg.block;
     let oc = cfg.output_layout.len().max(1);
     let mut apps: Vec<Box<AppChannel>> = Vec::with_capacity(MAX_APPS);

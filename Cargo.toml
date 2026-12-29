@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/dsp-core", "crates/layout-detect", "crates/hrtf", "crates/eq", "crates/automode", "crates/presets", "crates/renderers", "crates/runtime", "crates/platform-linux",
     "crates/platform-cpal",
     "crates/apo-core",
-    "crates/apo-windows", "crates/render-cli", "crates/app"]
+    "crates/apo-windows", "crates/render-cli", "crates/app", "crates/fpmode"]
 
 [workspace.package]
 version = "0.1.0"

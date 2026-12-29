@@ -364,6 +364,8 @@ fn audio_thread(
     status: Arc<Status>,
     stop: Arc<AtomicBool>,
 ) -> Box<dyn Backend> {
+    // Fading tails must not drop into slow subnormal floats once sound stops.
+    fpmode::flush_denormals_on_this_thread();
     let b = engine.block_frames();
     let oc = engine.output_channels();
     let sr = engine.sample_rate();

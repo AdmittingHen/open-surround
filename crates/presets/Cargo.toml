@@ -20,3 +20,6 @@ directories = "6"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+fpmode = { path = "../fpmode" }
