@@ -328,8 +328,9 @@ pub struct Paced<Q, F> {
 
 /// How much output a playback-only stream keeps queued: one device
 /// callback's worth plus a cushion of engine blocks. The cushion grows by a
-/// block each time the device runs dry, and shrinks again after a calm
-/// half minute.
+/// block each time the device runs dry, and shrinks again only after ten
+/// calm minutes. (Shrinking sooner means finding the edge again by running
+/// dry, which is an audible click, to save 2–3 ms.)
 #[derive(Debug, Clone)]
 pub struct Pacer {
     margin: usize,
@@ -341,7 +342,7 @@ pub struct Pacer {
 impl Pacer {
     pub const MIN_MARGIN: usize = 2;
     pub const MAX_MARGIN: usize = 12;
-    const CALM: Duration = Duration::from_secs(30);
+    const CALM: Duration = Duration::from_secs(600);
     /// Underruns while the stream starts up don't count.
     const SETTLE: Duration = Duration::from_millis(1000);
 
@@ -1015,13 +1016,14 @@ mod tests {
         p.update(4, t0 + Duration::from_secs(2));
         p.update(5, t0 + Duration::from_secs(3));
         assert_eq!(p.margin(), Pacer::MIN_MARGIN + 2);
-        // …and a calm half minute gives one back.
-        p.update(5, t0 + Duration::from_secs(20));
+        // …and only ten calm minutes give one back (not half a minute:
+        // that would find the edge again by clicking).
+        p.update(5, t0 + Duration::from_secs(60));
         assert_eq!(p.margin(), Pacer::MIN_MARGIN + 2);
-        p.update(5, t0 + Duration::from_secs(34));
+        p.update(5, t0 + Duration::from_secs(604));
         assert_eq!(p.margin(), Pacer::MIN_MARGIN + 1);
         for k in 0..100 {
-            p.update(6 + k, t0 + Duration::from_secs(40 + k));
+            p.update(6 + k, t0 + Duration::from_secs(610 + k));
         }
         assert_eq!(p.margin(), Pacer::MAX_MARGIN);
     }

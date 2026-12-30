@@ -38,6 +38,9 @@ const MAX_MARGIN_BLOCKS: usize = 8;
 /// app's largest burst is allowed on top.
 const ALLOW_SECS: f64 = 0.1;
 const MAX_ALLOW_SECS: f64 = 0.4;
+/// Audio back within this long after running dry counts as a gap (late
+/// audio); later than that, the app had paused or the sound had ended.
+const GAP_SECS: f64 = 0.25;
 /// Frames faded at a start, a stop or a seam.
 const SEAM: usize = 64;
 
@@ -133,6 +136,12 @@ pub(crate) struct Feed {
     /// Extra margin (blocks) beyond the burst, grown each time it ran dry.
     margin: usize,
     calm: usize,
+    /// Blocks since it last ran dry, while waiting to see whether audio
+    /// comes back soon (a gap) or not (the app paused or the sound ended).
+    dry_for: Option<usize>,
+    /// Size of the first chunk seen (at most 20 ms): the burst guess until
+    /// one is learned.
+    first_chunk: usize,
     primed: bool,
     started: bool,
     waited: usize,
@@ -171,6 +180,8 @@ impl Feed {
             since_cut: usize::MAX / 2,
             margin: PRIME_BLOCKS,
             calm: 0,
+            dry_for: None,
+            first_chunk: 0,
             primed: false,
             started: false,
             waited: 0,
@@ -196,9 +207,18 @@ impl Feed {
         self.margin * self.block + self.burst.max(self.burst_last)
     }
 
-    /// Frames to have queued before starting.
+    /// Frames to have queued before starting. Before any burst size has
+    /// been learned, the first chunk that arrived stands in for it: an app
+    /// that delivers 10 ms at a time must not start playing on its first
+    /// chunk alone, or it runs dry a few blocks later.
     fn prime_at(&self) -> usize {
-        self.margin * self.block + self.burst.max(self.burst_last)
+        let burst = self.burst.max(self.burst_last);
+        let burst = if burst == 0 {
+            self.top[0].max(self.first_chunk)
+        } else {
+            burst
+        };
+        self.margin * self.block + burst
     }
 
     fn restart(&mut self) {
@@ -229,6 +249,9 @@ impl Feed {
         let b = self.block;
         let mut r = Read::default();
         let avail = self.frames();
+        if self.first_chunk == 0 && avail > 0 {
+            self.first_chunk = avail.min((0.02 * self.rate) as usize);
+        }
 
         // How bursty the capture is: the most that arrived between reads
         // (not counting a backlog that was there before it started, and
@@ -325,6 +348,24 @@ impl Feed {
             r.dropped = true;
         }
 
+        // After running dry: audio back within GAP_SECS means it really
+        // was late (count it, and keep more margin from now on); nothing
+        // for longer means the app paused or the sound ended, which is
+        // not a fault and needs no extra latency.
+        if let Some(n) = self.dry_for {
+            if arrived > 0 && (n as f64 * b as f64) < GAP_SECS * self.rate {
+                let most = MAX_MARGIN_BLOCKS.max((0.06 * self.rate / b as f64).ceil() as usize);
+                self.margin = (self.margin + 1).min(most);
+                self.calm = 0;
+                r.xrun = true;
+                self.dry_for = None;
+            } else if (n as f64 * b as f64) >= GAP_SECS * self.rate {
+                self.dry_for = None;
+            } else {
+                self.dry_for = Some(n + 1);
+            }
+        }
+
         if !self.primed {
             if avail >= self.prime_at().max(b) {
                 self.primed = true;
@@ -370,13 +411,10 @@ impl Feed {
         let missing = need_len.saturating_sub(self.len);
         if missing > avail {
             // Ran dry: fade out what just played (backwards, so it joins
-            // without a jump), and give it more margin next time.
+            // without a jump). Whether it was late or simply stopped shows
+            // in the next few reads (see `dry_for`).
             self.primed = false;
-            // Most margin: some blocks, or 60 ms (blocks are short at
-            // high sample rates).
-            let most = MAX_MARGIN_BLOCKS.max((0.06 * self.rate / b as f64).ceil() as usize);
-            self.margin = (self.margin + 1).min(most);
-            self.calm = 0;
+            self.dry_for = Some(0);
             for f in 0..b {
                 let w = 1.0 - (f + 1) as f32 / b as f32;
                 let src = (b - 1 - f) * CH;
@@ -386,7 +424,6 @@ impl Feed {
             }
             self.restart();
             self.after_read = self.frames();
-            r.xrun = true;
             r.played = true;
             return r;
         }
@@ -545,7 +582,7 @@ mod tests {
             let (left, xruns, drops, _) = simulate(chunk, 1.0, 20.0);
             // The first start-up can run dry once while it learns the
             // burst size; never again after that.
-            assert!(xruns <= 1, "{chunk}-frame bursts: ran dry {xruns} times");
+            assert_eq!(xruns, 0, "{chunk}-frame bursts: ran dry {xruns} times");
             assert_eq!(drops, 0, "{chunk}-frame bursts: dropped audio");
             let settled = &left[left.len() / 2..];
             // A 0.5-amplitude sine at 0.05 rad/sample bends at most 0.00125.
@@ -562,7 +599,7 @@ mod tests {
         // ±0.05 %: two devices on separate clocks drift by about this much.
         for speed in [1.0005, 0.9995] {
             let (left, xruns, drops, feed) = simulate(480, speed, 60.0);
-            assert!(xruns <= 1, "speed {speed}: ran dry {xruns} times");
+            assert_eq!(xruns, 0, "speed {speed}: ran dry {xruns} times");
             assert_eq!(drops, 0, "speed {speed}: dropped audio");
             assert!(
                 (feed.ratio() - speed).abs() < 2e-4,
@@ -670,5 +707,49 @@ mod tests {
         let tail = &left[left.len() - 4800..];
         let peak = tail.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!((peak - 0.5).abs() < 0.01, "level kept: {peak}");
+    }
+
+    /// Plays 480-frame bursts for 2 s, nothing for `pause` seconds, then
+    /// 2 s more. Returns (times it counted running dry, margin after).
+    fn with_pause(pause: f64) -> (usize, usize) {
+        let (mut p, c) = rtrb::RingBuffer::<f32>::new(SR as usize * CH);
+        let mut feed = Feed::new(c, B, SR);
+        let start = feed.margin;
+        let blocks = ((4.0 + pause) * f64::from(SR) / B as f64) as usize;
+        let (mut owed, mut produced, mut xruns) = (0.0f64, 0usize, 0);
+        let mut out = vec![0.0f32; B * CH];
+        for k in 0..blocks {
+            let t = k as f64 * B as f64 / f64::from(SR);
+            let sending = t < 2.0 || t >= 2.0 + pause;
+            if sending {
+                owed += B as f64;
+            }
+            while owed >= 480.0 {
+                for _ in 0..480 {
+                    let v = (produced as f64 * 0.05).sin() as f32 * 0.5;
+                    for ch in 0..CH {
+                        let _ = p.push(if ch < 2 { v } else { 0.0 });
+                    }
+                    produced += 1;
+                }
+                owed -= 480.0;
+            }
+            xruns += usize::from(feed.read(&mut out).xrun);
+        }
+        (xruns, feed.margin - start)
+    }
+
+    #[test]
+    fn a_paused_app_is_not_a_dropout_and_adds_no_latency() {
+        let (xruns, grown) = with_pause(2.0);
+        assert_eq!(xruns, 0, "pause counted as a dropout");
+        assert_eq!(grown, 0, "pause added margin");
+    }
+
+    #[test]
+    fn a_short_gap_is_counted_once_and_adds_margin() {
+        let (xruns, grown) = with_pause(0.04);
+        assert_eq!(xruns, 1, "gap counted {xruns} times");
+        assert_eq!(grown, 1);
     }
 }
