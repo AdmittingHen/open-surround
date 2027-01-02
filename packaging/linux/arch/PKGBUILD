@@ -16,6 +16,8 @@ provides=("$_name")
 conflicts=("$_name" "$_name-beta" "$_name-beta-git")
 source=("$_name::git+$url.git#branch=main")
 sha256sums=('SKIP')
+# makepkg's LTO flags break linking ring (TLS for in-app update checks).
+options=('!lto')
 
 pkgver() {
   cd "$_name"
