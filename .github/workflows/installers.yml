@@ -15,6 +15,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Build number the in-app updater compares (grows with every run).
+  OPENSURROUND_BUILD: ${{ github.run_number }}
   # Beta-branch builds are "Open Surround Beta" (app name and packages).
   OPENSURROUND_CHANNEL: ${{ github.ref == 'refs/heads/beta' && 'beta' || '' }}
   # Package names: open-surround / open-surround-beta, Open-Surround[-Beta]-….
@@ -111,6 +113,10 @@ jobs:
       - name: Beta labels
         if: env.OPENSURROUND_CHANNEL == 'beta'
         run: packaging/linux/beta.sh
+      - name: Build identity (the Flatpak build can't see the runner's env)
+        run: |
+          sed -i "s/^        CARGO_NET_OFFLINE: .true.$/&\n        OPENSURROUND_BUILD: '$OPENSURROUND_BUILD'\n        GITHUB_SHA: '$GITHUB_SHA'/" packaging/linux/flatpak/org.bennas.opensurround.yml
+          grep -n "OPENSURROUND_BUILD\|GITHUB_SHA" packaging/linux/flatpak/org.bennas.opensurround.yml
       - name: Offline cargo sources
         run: |
           curl -fsSL -o /tmp/gen.py https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
@@ -286,11 +292,14 @@ jobs:
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos, arch, flatpak]
+    needs: [version, linux, windows, macos, arch, flatpak]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # release notes: commits since the last tag
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -298,7 +307,14 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "Open Surround ${GITHUB_REF_NAME}" --generate-notes
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          prev=$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)
+          if [ -n "$prev" ]; then range="$prev..$GITHUB_SHA"; else range="-20 $GITHUB_SHA"; fi
+          git log --no-merges --format='- %s' $range > notes.txt
+          # The in-app updater reads update.json (regular builds: the latest release).
+          python3 packaging/update-manifest.py dist "${GITHUB_REF_NAME#v}" "$OPENSURROUND_BUILD" "$GITHUB_SHA" notes.txt
+          gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "Open Surround ${GITHUB_REF_NAME}" --generate-notes
 
   # The beta branch keeps one rolling pre-release, "beta", with the newest
   # beta installers (main's stay as run artifacts; tags make releases).
@@ -316,6 +332,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # release notes: commits since the last beta
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -332,8 +351,30 @@ jobs:
             case "$n" in *-beta*|*-Beta-*) ;; *) n="${n/$VERSION/$VERSION-beta}" ;; esac
             cp "$f" "dist/$n"
           done
+          # Release notes: the commits since the beta this one replaces (its
+          # update.json names its commit).
+          gh release download beta -p update.json -O prev.json --repo "$GITHUB_REPOSITORY" --clobber 2>/dev/null || echo '{}' > prev.json
+          prev=$(python3 -c 'import json; print(json.load(open("prev.json")).get("commit", ""))')
+          if [ -n "$prev" ] && [ "$prev" != "$GITHUB_SHA" ] && git cat-file -e "$prev^{commit}" 2>/dev/null; then
+            git log --no-merges --format='- %s' "$prev..$GITHUB_SHA" > notes.txt
+          elif [ "$prev" = "$GITHUB_SHA" ]; then
+            # Same commit rebuilt: keep its notes.
+            python3 -c 'import json; print(json.load(open("prev.json")).get("notes", ""))' > notes.txt
+          else
+            git log --no-merges --format='- %s' -15 "$GITHUB_SHA" > notes.txt
+          fi
+          cat notes.txt
+          # The in-app updater reads update.json (beta builds: this release).
+          python3 packaging/update-manifest.py dist "$VERSION" "$OPENSURROUND_BUILD" "$GITHUB_SHA" notes.txt
           ls -l dist
+          {
+            echo "Rolling beta built from the beta branch at ${GITHUB_SHA::7} (build $OPENSURROUND_BUILD). Replaced on every push to beta. Installs as Open Surround Beta (packages: open-surround-beta). Arch: packaging/linux/arch-beta."
+            [ "$MAC" = success ] || echo "No macOS installer this time: the macOS build could not run."
+            echo
+            echo "## What's new"
+            cat notes.txt
+          } > body.md
           gh release delete beta --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
           gh release create beta dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
             --prerelease --title "Open Surround beta ($VERSION, ${GITHUB_SHA::7})" \
-            --notes "Rolling beta built from the beta branch at ${GITHUB_SHA::7}. Replaced on every push to beta. Installs as Open Surround Beta (packages: open-surround-beta). Arch: packaging/linux/arch-beta.$( [ "$MAC" = success ] || echo ' No macOS installer this time: the macOS build could not run.' )"
+            --notes-file body.md

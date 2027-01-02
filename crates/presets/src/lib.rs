@@ -97,6 +97,9 @@ pub struct Settings {
     pub app_mix: BTreeMap<String, mix::AppMix>,
     /// Monitor arrangement for placing apps.
     pub monitors: mix::MonitorLayout,
+    /// Look for a new version now and then (it is never installed without
+    /// asking).
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -133,6 +136,7 @@ impl Default for Settings {
             category_profiles: mix::CategoryProfiles::default(),
             app_mix: BTreeMap::new(),
             monitors: mix::MonitorLayout::default(),
+            check_for_updates: true,
         }
         .with_default_profiles()
     }

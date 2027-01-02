@@ -121,8 +121,19 @@ pub fn view(app: &App) -> Element<'_, Message> {
             "Bypassed"
         })
         .on_toggle(Message::SetEnabled);
+    // A waiting update: one click to the Updates section.
+    let update_hint: Element<'_, Message> = if app.update.state == crate::UpdateState::Available {
+        button(text("Update available").size(13))
+            .width(Length::Fill)
+            .style(button::success)
+            .on_press(Message::Navigate(Screen::Settings))
+            .into()
+    } else {
+        space().height(0).into()
+    };
     let sidebar = container(
-        column![nav, space().height(Length::Fill), power]
+        column![nav, space().height(Length::Fill), update_hint, power]
+            .spacing(8)
             .width(SIDEBAR_WIDTH)
             .height(Length::Fill),
     )
@@ -3401,6 +3412,134 @@ fn virtual_device_section(app: &App) -> Element<'_, Message> {
 
 // ---------------------------------------------------------------- settings
 
+/// Settings → Updates: this version, the newest, its notes, and the button.
+fn updates(app: &App) -> Element<'_, Message> {
+    use crate::UpdateState as S;
+    let u = &app.update;
+    let mut col = column![
+        text(format!("This version: {}", crate::update::current_label())),
+        text(format!("Installed as: {}", u.kind.describe())).size(13),
+    ]
+    .spacing(8);
+    if let Some(m) = &u.newest {
+        let when = if m.published.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", published {}",
+                m.published.get(..10).unwrap_or(&m.published)
+            )
+        };
+        col = col.push(text(format!("Newest version: {}{when}", m.label())));
+    }
+    let busy = matches!(
+        u.state,
+        S::Checking | S::Downloading | S::Installing | S::Restarting
+    );
+    let status: Option<String> = match &u.state {
+        S::Idle => None,
+        S::Checking => Some("Looking for a new version…".into()),
+        S::UpToDate => Some("You have the newest version.".into()),
+        S::Available => Some("A new version is ready to install. The sound keeps playing while it installs; then the new version takes over.".into()),
+        S::Downloading => {
+            let done = u.done.load(std::sync::atomic::Ordering::Relaxed);
+            Some(format!(
+                "Downloading… {:.1} of {:.1} MB",
+                done as f64 / 1e6,
+                u.total as f64 / 1e6
+            ))
+        }
+        S::Installing => Some(if cfg!(windows) || cfg!(target_os = "macos") {
+            "Installing… (approve the permission prompt if one appears)".into()
+        } else {
+            "Installing… (enter your password if asked)".into()
+        }),
+        S::Restarting => Some("Switching to the new version…".into()),
+        S::Failed(e) => Some(format!("Update failed: {e}")),
+    };
+    if let Some(s) = status {
+        let t = text(s).size(13);
+        col = col.push(if matches!(u.state, S::Failed(_)) {
+            t.style(text::danger)
+        } else {
+            t
+        });
+    }
+    if u.state == S::Downloading && u.total > 0 {
+        let done = u.done.load(std::sync::atomic::Ordering::Relaxed);
+        col = col.push(progress_bar(0.0..=1.0, done as f32 / u.total as f32).girth(8));
+    }
+
+    let mut buttons = row![].spacing(10);
+    let available = u.state == S::Available
+        || (matches!(u.state, S::Failed(_))
+            && u.newest
+                .as_ref()
+                .is_some_and(crate::update::Manifest::is_newer));
+    if available {
+        if let Some(cmd) = u.kind.manual_command() {
+            col = col.push(text("Update by rebuilding the package:").size(13));
+            col = col.push(
+                container(text(cmd).size(12).font(iced::Font::MONOSPACE))
+                    .padding(8)
+                    .style(container::bordered_box),
+            );
+            buttons = buttons.push(
+                button(text("Copy command"))
+                    .style(button::secondary)
+                    .on_press(Message::UpdateCopyCommand),
+            );
+        } else if u
+            .newest
+            .as_ref()
+            .is_some_and(|m| u.kind.pick(&m.files).is_some())
+        {
+            buttons = buttons.push(
+                button(text("Update now"))
+                    .style(button::success)
+                    .on_press(Message::UpdateStart),
+            );
+        } else {
+            col = col.push(
+                text("This release has no installer for this kind of install: download it from the release page.").size(13),
+            );
+        }
+    }
+    let check = button(text("Check now")).style(button::secondary);
+    buttons = buttons.push(if busy {
+        check
+    } else {
+        check.on_press(Message::UpdateCheck { manual: true })
+    });
+    buttons = buttons.push(
+        button(text("Release page"))
+            .style(button::text)
+            .on_press(Message::UpdateOpenPage),
+    );
+    col = col.push(buttons);
+
+    if let Some(m) = u
+        .newest
+        .as_ref()
+        .filter(|m| m.is_newer() && !m.notes.trim().is_empty())
+    {
+        col = col.push(text("What's new").size(15));
+        col = col.push(
+            container(scrollable(text(m.notes.trim()).size(13)).height(Length::Shrink))
+                .max_height(260)
+                .padding(8)
+                .width(Length::Fill)
+                .style(container::bordered_box),
+        );
+    }
+    col = col.push(
+        toggler(app.settings.check_for_updates)
+            .label("Check for updates automatically (nothing installs without you)")
+            .on_toggle(Message::UpdateAuto),
+    );
+    section("Updates", col)
+}
+
 fn settings(app: &App) -> Element<'_, Message> {
     column![
         title("Settings"),
@@ -3421,10 +3560,11 @@ fn settings(app: &App) -> Element<'_, Message> {
             ]
             .spacing(10),
         ),
+        updates(app),
         section(
             "About",
             column![
-                text(format!("{APP_NAME} {}", crate::APP_VERSION)),
+                text(format!("{APP_NAME} {}", crate::update::current_label())),
                 text("Free software under the GNU Affero General Public License v3.0. It comes with absolutely no warranty.").size(13),
                 text("Open Surround is not Dolby Atmos and does not decode Dolby or DTS bitstreams.").size(13),
                 text("Third-party components and their licenses are listed in THIRD_PARTY_NOTICES.md.").size(13),

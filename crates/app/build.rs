@@ -30,6 +30,22 @@ fn main() {
         println!("cargo::rustc-cfg=pulse_backend");
     }
     let _ = name;
+
+    // Release identity for the updater: the Installers run number (grows
+    // with every build) and the commit. Local builds are build 0.
+    for var in ["OPENSURROUND_BUILD", "GITHUB_SHA"] {
+        println!("cargo:rerun-if-env-changed={var}");
+    }
+    let build = std::env::var("OPENSURROUND_BUILD")
+        .ok()
+        .and_then(|b| b.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    println!("cargo:rustc-env=OPENSURROUND_BUILD_NUMBER={build}");
+    let commit = std::env::var("GITHUB_SHA").unwrap_or_default();
+    println!(
+        "cargo:rustc-env=OPENSURROUND_COMMIT={}",
+        commit.get(..7).unwrap_or("")
+    );
     #[cfg(windows)]
     {
         let mut res = winresource::WindowsResource::new();

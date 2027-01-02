@@ -4,10 +4,17 @@
 ; Add /DBETA for the beta channel: "Open Surround Beta", its own folder and
 ; Apps entry, and it removes the regular version first (they share the APO).
 ; Unsigned: SmartScreen may warn ("More info" → "Run anyway").
+;
+; In-app updates run it as:  Setup.exe /S /UPDATE /PID=<app's process id>
+; It then installs beside the running app without closing it: the running
+; files are renamed to *.old (Windows allows that), the new ones written,
+; and "update-ready" (holding that PID) tells the app to start the new
+; version. Once the old app has quit, the .old files are removed.
 
 Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
+!include "FileFunc.nsh"
 
 !ifndef VERSION
   !define VERSION "0.0.0"
@@ -57,12 +64,47 @@ VIAddVersionKey "LegalCopyright" "GNU AGPL v3.0"
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+Var Updating
+Var OldPid
+
+; Move a file that may be in use out of the way (a previous .old first).
+!macro SetAside FILE
+  Delete "${FILE}.old"
+  ${If} ${FileExists} "${FILE}.old"
+    Delete /REBOOTOK "${FILE}.old"
+    Rename "${FILE}.old" "${FILE}.old2"
+    Delete /REBOOTOK "${FILE}.old2"
+  ${EndIf}
+  ${If} ${FileExists} "${FILE}"
+    Rename "${FILE}" "${FILE}.old"
+  ${EndIf}
+!macroend
+
+; After the hand-over: remove a set-aside file (at the next restart if it
+; is somehow still in use).
+!macro RemoveOld FILE
+  Delete "${FILE}.old"
+  ${If} ${FileExists} "${FILE}.old"
+    Delete /REBOOTOK "${FILE}.old"
+  ${EndIf}
+!macroend
+
 Function .onInit
   ${IfNot} ${RunningX64}
     MessageBox MB_ICONSTOP "${APP} needs 64-bit Windows 10 or 11."
     Abort
   ${EndIf}
   SetRegView 64
+  StrCpy $Updating 0
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  ${IfNot} ${Errors}
+    StrCpy $Updating 1
+    ${GetOptions} $R0 "/PID=" $OldPid
+    ; Updating in place: this install, not the other channel's.
+    Return
+  ${EndIf}
   ; The regular and beta versions share the audio engine, so only one is
   ; installed at a time: remove the other one first.
   ReadRegStr $0 HKLM "Software\${OTHER_KEY}" "InstallDir"
@@ -76,8 +118,16 @@ Function .onInit
 FunctionEnd
 
 Section "Install"
-  ; Close a running copy so files can be replaced.
-  nsExec::Exec 'taskkill /IM ${EXE} /F'
+  ${If} $Updating == 1
+    ; The app keeps running (and playing): set its files aside instead.
+    Delete "$INSTDIR\update-ready"
+    !insertmacro SetAside "$INSTDIR\${EXE}"
+    !insertmacro SetAside "$INSTDIR\opensurround-direct.exe"
+    !insertmacro SetAside "$INSTDIR\opensurround_apo.dll"
+  ${Else}
+    ; Close a running copy so files can be replaced.
+    nsExec::Exec 'taskkill /IM ${EXE} /F'
+  ${EndIf}
   SetOutPath "$INSTDIR"
   File "${SRC}\${EXE}"
   File "${SRC}\opensurround-direct.exe"
@@ -105,6 +155,35 @@ Section "Install"
   WriteRegStr HKLM "${UNINST_KEY}" "URLInfoAbout" "https://github.com/AdmittingHen/open-surround"
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNINST_KEY}" "NoRepair" 1
+
+  ${If} $Updating == 1
+    ; Tell the app the new version is in place…
+    FileOpen $0 "$INSTDIR\update-ready" w
+    FileWrite $0 "$OldPid"
+    FileClose $0
+    ; …wait (up to 2 minutes) until the new version has taken over and
+    ; the old one quit…
+    StrCpy $R2 0
+    ${Do}
+      nsExec::ExecToStack 'tasklist /FI "PID eq $OldPid" /NH /FO CSV'
+      Pop $0
+      Pop $1
+      StrCpy $2 $1 1
+      ${If} $2 != '"'
+        ${Break}
+      ${EndIf}
+      Sleep 500
+      IntOp $R2 $R2 + 1
+      ${If} $R2 >= 240
+        ${Break}
+      ${EndIf}
+    ${Loop}
+    ; …then remove the old version.
+    !insertmacro RemoveOld "$INSTDIR\${EXE}"
+    !insertmacro RemoveOld "$INSTDIR\opensurround-direct.exe"
+    !insertmacro RemoveOld "$INSTDIR\opensurround_apo.dll"
+    Delete "$INSTDIR\update-ready"
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

@@ -33,7 +33,8 @@ prepare() {
 build() {
   cd "$_name"
   export RUSTUP_TOOLCHAIN=stable CARGO_TARGET_DIR=target
-  cargo build --frozen --release -p open-surround
+  # The in-app updater compares this commit with the newest release's.
+  GITHUB_SHA=$(git rev-parse HEAD) cargo build --frozen --release -p open-surround
   python packaging/icon.py target/icons 32 48 64 128 256
 }
 

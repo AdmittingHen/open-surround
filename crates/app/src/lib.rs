@@ -13,6 +13,7 @@ pub mod single;
 mod spectrum;
 pub mod tray;
 mod ui;
+pub mod update;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -386,6 +387,19 @@ pub enum Message {
     ImportCancel,
     ResetAll,
     Quit,
+    /// Updates: look now (button, or the periodic check).
+    UpdateCheck {
+        manual: bool,
+    },
+    UpdateChecked {
+        manual: bool,
+        result: Result<update::Manifest, String>,
+    },
+    UpdateStart,
+    UpdateInstalled(Result<update::install::Cutover, String>),
+    UpdateAuto(bool),
+    UpdateCopyCommand,
+    UpdateOpenPage,
 }
 
 pub struct App {
@@ -465,6 +479,62 @@ pub struct App {
     tray_queue: TrayQueue,
     tray: Option<Tray>,
     polling_apps: bool,
+    pub update: UpdateUi,
+}
+
+/// The Updates section's state.
+#[derive(Debug)]
+pub struct UpdateUi {
+    pub kind: update::InstallKind,
+    pub state: UpdateState,
+    /// Newest release seen (kept while installing, for its notes).
+    pub newest: Option<update::Manifest>,
+    pub last_check: Option<Instant>,
+    /// Bytes downloaded so far, and the file's size.
+    pub done: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    pub total: u64,
+    /// After starting the new copy: it should take over before this.
+    handover_by: Option<Instant>,
+}
+
+impl Default for UpdateUi {
+    fn default() -> Self {
+        Self {
+            kind: update::InstallKind::Unknown,
+            state: UpdateState::Idle,
+            newest: None,
+            last_check: None,
+            done: std::sync::Arc::default(),
+            total: 0,
+            handover_by: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Installing,
+    /// The new copy is starting and will take over.
+    Restarting,
+    Failed(String),
+}
+
+/// Run blocking work on its own thread, as a future for a `Task`.
+fn background<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> impl std::future::Future<Output = T> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("opensurround-update".into())
+        .spawn(move || {
+            let _ = tx.send(f());
+        });
+    async move { rx.await.expect("update worker finished") }
 }
 
 impl std::fmt::Debug for App {
@@ -560,6 +630,7 @@ impl App {
             tray_queue: TrayQueue::default(),
             tray: None,
             polling_apps: false,
+            update: UpdateUi::default(),
         }
     }
 
@@ -575,6 +646,16 @@ impl App {
         app.autostart_enabled = autostart::is_enabled();
         app.windows = platform::Windows::start();
         app.refresh_screens();
+        app.update.kind = update::detect();
+        if std::env::args().any(|a| a == update::install::AFTER_UPDATE) {
+            // This copy just took over from the old version: tidy up what
+            // it left, off the UI thread.
+            let _ = std::thread::Builder::new()
+                .name("opensurround-update-cleanup".into())
+                .spawn(update::install::cleanup_after_update);
+            app.info(format!("Updated to {}.", update::current_label()));
+            app.update.state = UpdateState::UpToDate;
+        }
         if !Tray::deferred() {
             app.tray = Tray::start(app.tray_queue.clone());
         }
@@ -1827,6 +1908,58 @@ impl App {
                 self.info("All settings reset to defaults.");
             }
             Message::Quit => return self.quit(),
+            Message::UpdateCheck { manual } => return self.update_check(manual),
+            Message::UpdateChecked { manual, result } => {
+                self.update.last_check = Some(Instant::now());
+                match result {
+                    Ok(m) => {
+                        let newer = m.is_newer();
+                        self.update.newest = Some(m);
+                        self.update.state = if newer {
+                            UpdateState::Available
+                        } else {
+                            UpdateState::UpToDate
+                        };
+                    }
+                    // A failed background check stays quiet (offline…);
+                    // one you asked for says why.
+                    Err(e) if manual => self.update.state = UpdateState::Failed(e),
+                    Err(_) => {
+                        if self.update.state == UpdateState::Checking {
+                            self.update.state = UpdateState::Idle;
+                        }
+                    }
+                }
+            }
+            Message::UpdateStart => return self.update_start(),
+            Message::UpdateInstalled(result) => match result {
+                Ok(cut) => {
+                    if let Err(e) = update::install::launch(&cut) {
+                        self.update.state = UpdateState::Failed(e);
+                    } else if cut == update::install::Cutover::QuitNow {
+                        return self.quit();
+                    } else {
+                        // The new copy asks this one to quit (see tick).
+                        self.update.state = UpdateState::Restarting;
+                        self.update.handover_by = Some(Instant::now() + Duration::from_secs(90));
+                    }
+                }
+                Err(e) => self.update.state = UpdateState::Failed(e),
+            },
+            Message::UpdateAuto(on) => {
+                self.settings.check_for_updates = on;
+                self.dirty_since = Some(Instant::now());
+            }
+            Message::UpdateCopyCommand => {
+                if let Some(c) = self.update.kind.manual_command() {
+                    return iced::clipboard::write(c);
+                }
+            }
+            Message::UpdateOpenPage => {
+                if let Err(e) = platform::open_url(&update::release_page()) {
+                    self.error(format!("Could not open the release page: {e}"));
+                }
+            }
         }
         Task::none()
     }
@@ -1873,8 +2006,93 @@ impl App {
         spectrum::smooth(&mut self.spectrum_after, &after);
     }
 
+    fn update_check(&mut self, manual: bool) -> Task<Message> {
+        if matches!(
+            self.update.state,
+            UpdateState::Checking
+                | UpdateState::Downloading
+                | UpdateState::Installing
+                | UpdateState::Restarting
+        ) {
+            return Task::none();
+        }
+        if manual {
+            self.update.state = UpdateState::Checking;
+        }
+        self.update.last_check = Some(Instant::now());
+        let url = update::manifest_url();
+        Task::perform(
+            background(move || update::fetch_manifest(&url)),
+            move |result| Message::UpdateChecked { manual, result },
+        )
+    }
+
+    fn update_start(&mut self) -> Task<Message> {
+        let Some(m) = self.update.newest.clone() else {
+            return Task::none();
+        };
+        let kind = self.update.kind.clone();
+        let Some(entry) = kind.pick(&m.files).cloned() else {
+            self.update.state =
+                UpdateState::Failed("this release has no file for this kind of install".into());
+            return Task::none();
+        };
+        self.update.state = UpdateState::Downloading;
+        self.update.total = entry.size;
+        self.update.done = std::sync::Arc::default();
+        let done = self.update.done.clone();
+        let url = m.url_of(&update::manifest_url(), &entry.name);
+        Task::perform(
+            background(move || {
+                let dir = update::staging_dir();
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("can't save the download: {e}"))?;
+                let file = dir.join(&entry.name);
+                update::download(&url, &entry, &file, &done)?;
+                // Tell the UI we're past downloading (it shows "Installing"
+                // once the count reaches the total).
+                done.store(entry.size, std::sync::atomic::Ordering::Relaxed);
+                update::install::install(&kind, &file)
+            }),
+            Message::UpdateInstalled,
+        )
+    }
+
     fn tick(&mut self) -> Task<Message> {
         self.ticks += 1;
+        // Updates: a newer copy asked this one to quit (it has taken over).
+        if single::take_quit_request() {
+            return self.quit();
+        }
+        if self.update.state == UpdateState::Downloading
+            && self.update.total > 0
+            && self.update.done.load(std::sync::atomic::Ordering::Relaxed) >= self.update.total
+        {
+            self.update.state = UpdateState::Installing;
+        }
+        if let Some(by) = self.update.handover_by
+            && Instant::now() > by
+        {
+            self.update.handover_by = None;
+            self.update.state = UpdateState::Failed(
+                "the new version didn't start, so this one keeps running. Try again, or install it from the release page.".into(),
+            );
+        }
+        // Look for updates a little after start, then every six hours.
+        if self.store.is_some() && self.settings.check_for_updates {
+            let due = match self.update.last_check {
+                None => self.ticks >= 40,
+                Some(t) => t.elapsed() > Duration::from_secs(6 * 3600),
+            };
+            if due {
+                let t = self.update_check(false);
+                return Task::batch([t, self.tick_rest()]);
+            }
+        }
+        self.tick_rest()
+    }
+
+    fn tick_rest(&mut self) -> Task<Message> {
         if self.info.is_some() && self.window.is_some() {
             self.refresh_info();
         }

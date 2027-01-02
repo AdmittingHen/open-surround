@@ -773,6 +773,25 @@ pub fn write_direct_config(
 
 /// Open the OS sound settings (Windows: classic Sound panel, where the
 /// default device and speaker setup live; macOS: Audio MIDI Setup).
+/// Open a web page in the default browser.
+pub fn open_url(url: &str) -> Result<(), String> {
+    let r = if cfg!(windows) {
+        // "start" treats its first quoted argument as a window title.
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else if std::env::var_os("FLATPAK_ID").is_some() {
+        std::process::Command::new("flatpak-spawn")
+            .args(["--host", "xdg-open", url])
+            .spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    r.map(|_| ()).map_err(|e| e.to_string())
+}
+
 pub fn open_sound_settings() -> Result<(), String> {
     let r = if cfg!(windows) {
         std::process::Command::new("control")

@@ -22,6 +22,9 @@ finish-args:
   - --filesystem=xdg-config/autostart:create
   # Tray icon.
   - --talk-name=org.kde.StatusNotifierWatcher
+  # In-app updates: install the new release's .flatpak bundle on the host
+  # (flatpak-spawn --host flatpak install --bundle …), then start it.
+  - --talk-name=org.freedesktop.Flatpak
   # Screen placement: window tracking via a KWin script (KDE) or a Shell
   # extension (GNOME), and screen names from Mutter. The scripts call back
   # on org.bennas.opensurround.Windows (an app may own its own sub-names).

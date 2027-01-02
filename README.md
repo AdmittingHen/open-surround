@@ -16,6 +16,8 @@ Download from the [Releases](https://github.com/AdmittingHen/open-surround/relea
 
 **Beta:** the `beta` branch gets newer builds first. Its installers are on the rolling [beta pre-release](https://github.com/AdmittingHen/open-surround/releases/tag/beta); on Arch use `packaging/linux/arch-beta/PKGBUILD` (`open-surround-beta`). Installers from `main` stay as the stable builds.
 
+**Updates:** Settings → Updates shows this version, the newest one and what's new, and updates with one click: the new version installs beside the running one while the sound keeps playing, takes over, then the old one is removed. Windows asks for admin permission once; .deb/.rpm and macOS ask for your password; Arch builds from the PKGBUILD, so the app shows the command to run. It checks every six hours (turn that off in the same section); nothing installs without you.
+
 The beta installs as **Open Surround Beta** everywhere: the app, menu entry, Apps list and packages (`open-surround-beta` deb/rpm/Arch, `Open-Surround-Beta-…` AppImage, Windows and macOS installers, Flatpak branch `beta`). It shares settings with the regular version. On Linux and Windows installing one replaces the other, since they share the audio device; on macOS and Flatpak the two can sit side by side, but run only one at a time.
 
 Open Surround is **not** Dolby Atmos and does not decode Dolby or DTS bitstreams. It spatializes decoded multichannel audio sent to its virtual output device.

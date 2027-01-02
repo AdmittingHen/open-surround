@@ -32,6 +32,14 @@ rtrb = "0.4"
 realfft = "3.5"
 rfd = "0.18"
 auto-launch = "0.6"
+# In-app updates: HTTPS with the system's certificates, checksums.
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
+# Unpacking updates (Linux tarball; the Windows zip's deflate backend).
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 # Only for `--features cpal-check` on Linux; Windows/macOS get it below.
 platform-cpal = { path = "../platform-cpal", optional = true }
 
@@ -40,6 +48,7 @@ platform-cpal = { path = "../platform-cpal", optional = true }
 cpal-check = ["dep:platform-cpal"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tar = { version = "0.4", default-features = false }
 platform-linux = { path = "../platform-linux" }
 ksni = { version = "0.3", default-features = false, features = ["blocking", "async-io"] }
 
@@ -49,6 +58,7 @@ tray-icon = { version = "0.28", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 apo-windows = { path = "../apo-windows" }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"
