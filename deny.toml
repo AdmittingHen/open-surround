@@ -34,15 +34,7 @@ confidence-threshold = 0.9
 
 [advisories]
 yanked = "warn"
-ignore = [
-    # zbus 5: a message with an unknown header field stops the connection.
-    # Fixed only in zbus 6, but ksni (tray) and mundy (via iced) require
-    # zbus ^5, so it can't be upgraded yet. Open Surround is a session-bus
-    # client only (tray, theme, portal): a peer on the user's own session
-    # could stop those answering; audio is unaffected and nothing runs as
-    # a system service. Remove once ksni and iced move to zbus 6.
-    { id = "RUSTSEC-2026-0724", reason = "zbus 6 not yet usable (ksni, iced need ^5); session-bus client only" },
-]
+ignore = []
 
 [bans]
 multiple-versions = "allow"
