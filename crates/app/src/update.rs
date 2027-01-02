@@ -78,7 +78,23 @@ pub struct Manifest {
     pub published: String,
     #[serde(default)]
     pub notes: String,
+    /// Earlier releases' notes, newest first (this one included).
+    #[serde(default)]
+    pub history: Vec<Release>,
     pub files: Vec<FileEntry>,
+}
+
+/// One release's notes, in a manifest's history.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Release {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub build: u64,
+    #[serde(default)]
+    pub commit: String,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -118,6 +134,41 @@ impl Manifest {
                     .is_some_and(|c| !self.commit.is_empty() && !self.commit.starts_with(c));
         }
         is_newer(&self.version, self.build, cur, build())
+    }
+
+    /// What changed since this copy: the notes of every release newer
+    /// than it (just this release's when that can't be told).
+    pub fn notes_since_current(&self) -> String {
+        self.notes_since(build(), commit())
+    }
+
+    fn notes_since(&self, cur_build: u64, cur_commit: Option<&str>) -> String {
+        let newer: Vec<&Release> = if self.history.is_empty() {
+            Vec::new()
+        } else if cur_build > 0 {
+            self.history
+                .iter()
+                .filter(|r| r.build > cur_build)
+                .collect()
+        } else if let Some(c) = cur_commit {
+            // Builds without a number: everything after our commit, if the
+            // history reaches back that far.
+            match self.history.iter().position(|r| r.commit.starts_with(c)) {
+                Some(i) => self.history[..i].iter().collect(),
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        if newer.len() <= 1 {
+            return self.notes.trim().to_owned();
+        }
+        newer
+            .iter()
+            .filter(|r| !r.notes.trim().is_empty())
+            .map(|r| format!("Build {}:\n{}", r.build, r.notes.trim()))
+            .collect::<Vec<_>>()
+            .join("\n\n")
     }
 
     /// Download URL of one of its files (they sit beside the manifest).
@@ -703,5 +754,58 @@ mod tests {
         assert!(!app.join(".update-new").exists());
         *TEST_EXE.lock().unwrap() = None;
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn notes_cover_every_release_since_this_copy() {
+        let r = |build: u64, commit: &str, notes: &str| Release {
+            version: "0.1.0".into(),
+            build,
+            commit: commit.into(),
+            notes: notes.into(),
+        };
+        let m = Manifest {
+            version: "0.1.0".into(),
+            build: 30,
+            commit: "ccc".into(),
+            published: String::new(),
+            notes: "- third".into(),
+            history: vec![
+                r(30, "ccc", "- third"),
+                r(20, "bbb", "- second"),
+                r(10, "aaa", "- first"),
+            ],
+            files: Vec::new(),
+        };
+        // One release behind: just its notes.
+        assert_eq!(m.notes_since(20, None), "- third");
+        // Two behind: both, newest first.
+        assert_eq!(
+            m.notes_since(10, None),
+            "Build 30:\n- third\n\nBuild 20:\n- second"
+        );
+        // A build without a number, known by its commit.
+        assert_eq!(
+            m.notes_since(0, Some("aaa")),
+            "Build 30:\n- third\n\nBuild 20:\n- second"
+        );
+        assert_eq!(m.notes_since(0, None), "- third");
+    }
+
+    /// Against the real beta release (network; run by hand with
+    /// `cargo test -p open-surround -- --ignored real_beta`).
+    #[test]
+    #[ignore = "needs the network"]
+    fn real_beta_release_downloads_and_checks_out() {
+        let url = format!("{REPO}/releases/download/beta/update.json");
+        let m = fetch_manifest(&url).expect("manifest");
+        assert!(m.build > 0 && !m.files.is_empty());
+        let f = m.files.iter().min_by_key(|f| f.size).unwrap().clone();
+        let dest = std::env::temp_dir().join(format!("os-real-{}", f.name));
+        let done = AtomicU64::new(0);
+        download(&m.url_of(&url, &f.name), &f, &dest, &done).expect("download");
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), f.size);
+        eprintln!("build {}: {} ({} bytes) checks out", m.build, f.name, f.size);
+        let _ = std::fs::remove_file(&dest);
     }
 }

@@ -313,7 +313,8 @@ jobs:
           if [ -n "$prev" ]; then range="$prev..$GITHUB_SHA"; else range="-20 $GITHUB_SHA"; fi
           git log --no-merges --format='- %s' $range > notes.txt
           # The in-app updater reads update.json (regular builds: the latest release).
-          python3 packaging/update-manifest.py dist "${GITHUB_REF_NAME#v}" "$OPENSURROUND_BUILD" "$GITHUB_SHA" notes.txt
+          gh release download -p update.json -O prev.json --repo "$GITHUB_REPOSITORY" --clobber 2>/dev/null || echo '{}' > prev.json
+          python3 packaging/update-manifest.py dist "${GITHUB_REF_NAME#v}" "$OPENSURROUND_BUILD" "$GITHUB_SHA" notes.txt prev.json
           gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --title "Open Surround ${GITHUB_REF_NAME}" --generate-notes
 
   # The beta branch keeps one rolling pre-release, "beta", with the newest
@@ -365,7 +366,7 @@ jobs:
           fi
           cat notes.txt
           # The in-app updater reads update.json (beta builds: this release).
-          python3 packaging/update-manifest.py dist "$VERSION" "$OPENSURROUND_BUILD" "$GITHUB_SHA" notes.txt
+          python3 packaging/update-manifest.py dist "$VERSION" "$OPENSURROUND_BUILD" "$GITHUB_SHA" notes.txt prev.json
           ls -l dist
           {
             echo "Rolling beta built from the beta branch at ${GITHUB_SHA::7} (build $OPENSURROUND_BUILD). Replaced on every push to beta. Installs as Open Surround Beta (packages: open-surround-beta). Arch: packaging/linux/arch-beta."

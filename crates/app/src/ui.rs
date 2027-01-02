@@ -3518,14 +3518,16 @@ fn updates(app: &App) -> Element<'_, Message> {
     );
     col = col.push(buttons);
 
-    if let Some(m) = u
+    if let Some(notes) = u
         .newest
         .as_ref()
-        .filter(|m| m.is_newer() && !m.notes.trim().is_empty())
+        .filter(|m| m.is_newer())
+        .map(crate::update::Manifest::notes_since_current)
+        .filter(|n| !n.is_empty())
     {
         col = col.push(text("What's new").size(15));
         col = col.push(
-            container(scrollable(text(m.notes.trim()).size(13)).height(Length::Shrink))
+            container(scrollable(text(notes).size(13)).height(Length::Shrink))
                 .max_height(260)
                 .padding(8)
                 .width(Length::Fill)
