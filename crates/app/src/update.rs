@@ -567,6 +567,7 @@ mod tests {
 
     /// Serves `files` (path → body) over plain HTTP on a local port, for
     /// as many requests as come; returns the base URL.
+    #[cfg(target_os = "linux")]
     fn serve(files: Vec<(String, Vec<u8>)>) -> String {
         use std::io::{BufRead, BufReader};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
