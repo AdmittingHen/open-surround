@@ -805,7 +805,10 @@ mod tests {
         let done = AtomicU64::new(0);
         download(&m.url_of(&url, &f.name), &f, &dest, &done).expect("download");
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), f.size);
-        eprintln!("build {}: {} ({} bytes) checks out", m.build, f.name, f.size);
+        eprintln!(
+            "build {}: {} ({} bytes) checks out",
+            m.build, f.name, f.size
+        );
         let _ = std::fs::remove_file(&dest);
     }
 }
