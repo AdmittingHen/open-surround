@@ -10,7 +10,7 @@
 //! old version ([`cleanup_after_update`]).
 
 use std::ffi::OsString;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::InstallKind;
@@ -279,7 +279,9 @@ fn replace_named(dir: &Path, new: &Path, entries: &[OsString]) -> Result<(), Str
 
 /// A path inside an archive, made safe: relative, no `..`; `strip` leading
 /// parts dropped.
+#[cfg(any(target_os = "linux", windows, test))]
 fn safe_relative(p: &Path, strip: usize) -> Option<PathBuf> {
+    use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components().skip(strip) {
         match c {
